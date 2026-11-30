@@ -4,6 +4,13 @@
 #include "util_kernels.hpp"
 #include <cublas_v2.h>
 
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <hdf5.h>
+#include <unistd.h>
+
 #if TIME_MPI
 enum_array<ProfilerTimesFull, profiler_t, 3> t_list;
 enum_array<ProfilerTimes, profiler_t, 10> t_list_f;
@@ -462,104 +469,210 @@ void Matrix::init_mat_from_file(std::string dirname, bool aux_mat)
         MPICHECK(MPI_Abort(MPI_COMM_WORLD, 1));
         exit(1);
     }
-    using namespace HighFive;
+    const double t_load_start = MPI_Wtime();
     double *h_mat = new double[(size_t)padded_size * num_cols * num_rows];
 
-    try
+    // Every rank needs the same contiguous range of every one of its row
+    // files: elements [col_start * block_size, (col_start + num_cols) * block_size)
+    // of the 1-D dataset "vec".  The ranks therefore read their own slabs
+    // independently, without MPI-IO.  (The previous implementation read the
+    // files one after another with collective MPI-IO over the row
+    // communicator; ROMIO's two-phase I/O then funnelled each multi-GB file
+    // through a handful of aggregator ranks (cb_nodes = stripe count), so the
+    // whole job read at the speed of ~8 client streams.)
+    //
+    //  * Files are visited in a rank-dependent rotated order, so at any moment
+    //    the ranks of a row group read different files, i.e. different OSTs.
+    //  * Each rank reads several files concurrently with a small thread team
+    //    (FFTMATVEC_IO_THREADS, default 4).  HDF5 is not thread-safe, so file
+    //    metadata and attribute checks go through HDF5 one thread at a time;
+    //    the bulk data of a contiguous, unfiltered little-endian double dataset
+    //    is then read with pread() at the dataset's file offset.  Any other
+    //    layout falls back to an HDF5 hyperslab read.
+    const size_t row_start =
+        Utils::get_start_index(glob_num_rows, comm.get_row_color(), comm.get_proc_rows());
+    const size_t col_start =
+        Utils::get_start_index(glob_num_cols, comm.get_col_color(), comm.get_proc_cols());
+    const size_t slab_len = (size_t)num_cols * block_size;
+    const size_t slab_first = col_start * block_size;
+    const size_t row_len = (size_t)num_cols * padded_size;
+
+    const size_t n_files = num_rows;
+    const size_t rotation =
+        (n_files > 0) ? ((size_t)comm.get_col_color() * n_files) / comm.get_proc_cols() : 0;
+
+    int n_threads = 4;
+    if (const char *env = std::getenv("FFTMATVEC_IO_THREADS"))
     {
-        FileAccessProps fapl;
-        fapl.add(MPIOFileAccess{comm.get_row_comm(), MPI_INFO_NULL});
-        fapl.add(MPIOCollectiveMetadata{});
+        const int v = std::atoi(env);
+        if (v > 0)
+            n_threads = v;
+    }
+    if ((size_t)n_threads > n_files)
+        n_threads = (n_files > 0) ? (int)n_files : 1;
 
-        auto xfer_props = DataTransferProps{};
-        xfer_props.add(UseCollectiveIO{});
+    std::string error_msg;
+    bool failed = false;
 
-        size_t row_start = Utils::get_start_index(glob_num_rows, comm.get_row_color(), comm.get_proc_rows());
-        std::vector<double> vec(block_size * num_cols);
-        for (int r = 0; r < num_rows; r++)
+#pragma omp parallel num_threads(n_threads)
+    {
+        std::vector<double> vec(slab_len);
+
+#pragma omp for schedule(dynamic, 1)
+        for (size_t i = 0; i < n_files; i++)
         {
-            std::string zero_pad_vec_str = Utils::zero_pad(r + row_start, 6);
-            std::string vec_filename = dirname + zero_pad_vec_str + ".h5";
-            File file(vec_filename, File::ReadOnly, fapl);
+            bool skip;
+#pragma omp atomic read
+            skip = failed;
+            if (skip)
+                continue;
 
-            auto dataset = file.getDataSet("vec");
+            const size_t r = (rotation + i) % n_files;
+            const std::string vec_filename = dirname + Utils::zero_pad(r + row_start, 6) + ".h5";
+            std::string err;
+            haddr_t data_offset = HADDR_UNDEF;
+            bool raw_read = false;
 
-            int reindex, n_blocks, steps;
-            dataset.getAttribute("reindex").read<int>(reindex);
-            dataset.getAttribute("n_param").read<int>(n_blocks);
-            dataset.getAttribute("param_steps").read<int>(steps);
-            if (checksum != 0)
+#pragma omp critical(fftmatvec_hdf5)
             {
-                int checksum_read;
-                dataset.getAttribute("checksum").read<int>(checksum_read);
-                if (checksum_read != checksum)
+                try
                 {
-                    if (comm.get_world_rank() == 0)
+                    using namespace HighFive;
+                    File file(vec_filename, File::ReadOnly);
+                    auto dataset = file.getDataSet("vec");
+
+                    int reindex, n_blocks, steps;
+                    dataset.getAttribute("reindex").read<int>(reindex);
+                    dataset.getAttribute("n_param").read<int>(n_blocks);
+                    dataset.getAttribute("param_steps").read<int>(steps);
+                    char buf[512];
+                    buf[0] = '\0';
+                    if (checksum != 0)
                     {
-                        fprintf(stderr,
-                                "Checksum mismatch in matrix row %d. Expected %d, got %d.\n",
-                                r + row_start, checksum, checksum_read);
-                        MPICHECK(MPI_Abort(comm.get_global_comm(), 1));
+                        int checksum_read;
+                        dataset.getAttribute("checksum").read<int>(checksum_read);
+                        if (checksum_read != checksum)
+                            snprintf(buf, sizeof(buf),
+                                     "Checksum mismatch in matrix row %zu. Expected %d, got %d.\n",
+                                     r + row_start, checksum, checksum_read);
                     }
+                    if (buf[0] != '\0')
+                    {
+                        // checksum mismatch already recorded
+                    }
+                    else if (!reindex)
+                        snprintf(buf, sizeof(buf), "reindex must be true. Got reindex = %d.\n",
+                                 reindex);
+                    else if (steps != block_size)
+                        snprintf(buf, sizeof(buf),
+                                 "steps must be equal to block_size. Got steps = %d, block_size "
+                                 "= %d.\n",
+                                 steps, block_size);
+                    else if (n_blocks != glob_num_cols)
+                        snprintf(buf, sizeof(buf),
+                                 "n_blocks must be equal to glob_num_cols. Got n_blocks = %d, "
+                                 "glob_num_cols = %d.\n",
+                                 n_blocks, glob_num_cols);
+                    err = buf;
+
+                    if (err.empty())
+                    {
+                        const hid_t dset_id = dataset.getId();
+                        const hid_t dcpl = H5Dget_create_plist(dset_id);
+                        const hid_t ftype = H5Dget_type(dset_id);
+                        const hid_t fspace = H5Dget_space(dset_id);
+                        const bool contiguous = dcpl >= 0 && H5Pget_layout(dcpl) == H5D_CONTIGUOUS &&
+                                                H5Pget_nfilters(dcpl) == 0;
+                        const bool is_le_double = ftype >= 0 && H5Tequal(ftype, H5T_IEEE_F64LE) > 0 &&
+                                                  H5Tequal(H5T_NATIVE_DOUBLE, H5T_IEEE_F64LE) > 0;
+                        hsize_t dims[1] = {0};
+                        const bool fits = fspace >= 0 && H5Sget_simple_extent_ndims(fspace) == 1 &&
+                                          H5Sget_simple_extent_dims(fspace, dims, nullptr) == 1 &&
+                                          dims[0] >= slab_first + slab_len;
+                        if (dcpl >= 0)
+                            H5Pclose(dcpl);
+                        if (ftype >= 0)
+                            H5Tclose(ftype);
+                        if (fspace >= 0)
+                            H5Sclose(fspace);
+                        if (contiguous && is_le_double && fits)
+                        {
+                            data_offset = H5Dget_offset(dset_id);
+                            raw_read = (data_offset != HADDR_UNDEF);
+                        }
+                        if (!raw_read)
+                            dataset.select({slab_first}, {slab_len}).read_raw(vec.data());
+                    }
+                }
+                catch (const std::exception &e)
+                {
+                    err = std::string("Error reading matrix from file: ") + e.what() + "\n";
                 }
             }
 
-            if (!reindex)
+            if (err.empty() && raw_read)
             {
-                if (comm.get_world_rank() == 0)
-                    fprintf(stderr, "reindex must be true. Got reindex = %d.\n", reindex);
-                MPICHECK(MPI_Abort(comm.get_global_comm(), 1));
-            }
-            else if (steps != block_size)
-            {
-                if (comm.get_world_rank() == 0)
-                    fprintf(stderr,
-                            "steps must be equal to block_size. Got steps = %d, block_size = %d.\n",
-                            steps, block_size);
-                MPICHECK(MPI_Abort(comm.get_global_comm(), 1));
-            }
-            else if (n_blocks != glob_num_cols)
-            {
-                if (comm.get_world_rank() == 0)
-                    fprintf(stderr,
-                            "n_blocks must be equal to glob_num_cols. Got n_blocks = %d, "
-                            "glob_num_cols "
-                            "= "
-                            "%d.\n",
-                            n_blocks, glob_num_cols);
-                MPICHECK(MPI_Abort(comm.get_global_comm(), 1));
-            }
-
-            size_t col_start = Utils::get_start_index(glob_num_cols, comm.get_col_color(), comm.get_proc_cols());
-
-            dataset.select({col_start * block_size}, {(size_t)num_cols * block_size})
-                .read(vec, xfer_props);
-            Utils::check_collective_io(xfer_props);
-#pragma omp parallel for collapse(2)
-            for (int c = 0; c < num_cols; c++)
-            {
-                for (int t = 0; t < padded_size; t++)
+                const int fd = open(vec_filename.c_str(), O_RDONLY);
+                if (fd < 0)
                 {
-                    if (t < block_size)
-                    {
-                        h_mat[(size_t)r * num_cols * padded_size + (size_t)c * padded_size + t] = vec[(size_t)c * block_size + t];
-                    }
-                    else
-                    {
-                        h_mat[(size_t)r * num_cols * padded_size + (size_t)c * padded_size + t] = 0.0;
-                    }
+                    err = "Error reading matrix from file: cannot open " + vec_filename + ": " +
+                          std::strerror(errno) + "\n";
                 }
+                else
+                {
+                    char *dst = reinterpret_cast<char *>(vec.data());
+                    size_t remaining = slab_len * sizeof(double);
+                    off_t pos = (off_t)(data_offset + slab_first * sizeof(double));
+                    while (remaining > 0)
+                    {
+                        const ssize_t got = pread(fd, dst, remaining, pos);
+                        if (got < 0 && errno == EINTR)
+                            continue;
+                        if (got <= 0)
+                        {
+                            err = "Error reading matrix from file: short read from " +
+                                  vec_filename + (got < 0 ? std::string(": ") + std::strerror(errno)
+                                                          : std::string(" (unexpected EOF)")) +
+                                  "\n";
+                            break;
+                        }
+                        dst += got;
+                        pos += got;
+                        remaining -= (size_t)got;
+                    }
+                    close(fd);
+                }
+            }
+
+            if (!err.empty())
+            {
+#pragma omp critical(fftmatvec_load_error)
+                {
+                    if (error_msg.empty())
+                        error_msg = err;
+#pragma omp atomic write
+                    failed = true;
+                }
+                continue;
+            }
+
+            double *dst_row = h_mat + r * row_len;
+            for (size_t c = 0; c < num_cols; c++)
+            {
+                std::memcpy(dst_row + c * padded_size, vec.data() + c * block_size,
+                            sizeof(double) * block_size);
+                std::memset(dst_row + c * padded_size + block_size, 0,
+                            sizeof(double) * (padded_size - block_size));
             }
         }
     }
-    catch (const std::exception &e)
+
+    if (failed)
     {
-        if (comm.get_world_rank() == 0)
-            fprintf(stderr, "Error reading matrix from file: %s\n", e.what());
+        fprintf(stderr, "[rank %d] %s", comm.get_world_rank(), error_msg.c_str());
         MPICHECK(MPI_Abort(comm.get_global_comm(), 1));
     }
-
-    cublasHandle_t cublasHandle = comm.get_cublasHandle();
+    const double t_read_end = MPI_Wtime();
 
     if (aux_mat)
     {
@@ -578,6 +691,21 @@ void Matrix::init_mat_from_file(std::string dirname, bool aux_mat)
     }
 
     delete[] h_mat;
+
+    if (const char *env = std::getenv("FFTMATVEC_LOAD_TIMING"))
+    {
+        if (std::atoi(env) != 0)
+        {
+            // Collective over the global communicator; only enabled on request.
+            double local[2] = {t_read_end - t_load_start, MPI_Wtime() - t_read_end};
+            double max_t[2];
+            MPICHECK(MPI_Reduce(local, max_t, 2, MPI_DOUBLE, MPI_MAX, 0, comm.get_global_comm()));
+            if (comm.get_world_rank() == 0)
+                printf("init_mat_from_file(%s): read %.3f s, GPU setup %.3f s (max over ranks, "
+                       "%d I/O threads per rank)\n",
+                       dirname.c_str(), max_t[0], max_t[1], n_threads);
+        }
+    }
 }
 
 void Matrix::matvec(Vector &x, Vector &y, bool use_aux_mat, bool full)
