@@ -4,6 +4,11 @@
 #include "shared.hpp"
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+
 int proc_rows, proc_cols;
 int NUM_BLOCKS = 3, BLOCK_SIZE = 4;
 
@@ -780,6 +785,152 @@ TEST_F(VectorTest, WriteToFile) {
     }
     delete[] h_vec;
     delete[] h_vec2;
+  }
+}
+
+// ---- Vector file I/O: independent pread/pwrite path vs collective MPI-IO ----
+
+static void set_vec_collective_io(bool on) {
+  if (on)
+    setenv("FFTMATVEC_VEC_COLLECTIVE_IO", "1", 1);
+  else
+    unsetenv("FFTMATVEC_VEC_COLLECTIVE_IO");
+}
+
+// Host copy of the local part of v (empty off the grid).
+static std::vector<double> host_copy(Vector &v) {
+  std::vector<double> h;
+  if (v.on_grid()) {
+    h.resize((size_t)v.get_num_blocks() * v.get_block_size());
+    gpuErrchk(cudaMemcpy(h.data(), v.get_d_vec(), h.size() * sizeof(double),
+                         cudaMemcpyDeviceToHost));
+  }
+  return h;
+}
+
+// Fill v with values that depend on the global index (so misplaced slabs are
+// detected) and use all mantissa bits.
+static void fill_global_pattern(Vector &v, Comm &comm) {
+  if (v.on_grid()) {
+    const bool col = v.get_row_or_col() == "col";
+    const size_t start = Utils::get_start_index(
+        v.get_glob_num_blocks(), col ? comm.get_col_color() : comm.get_row_color(),
+        col ? comm.get_proc_cols() : comm.get_proc_rows());
+    std::vector<double> h((size_t)v.get_num_blocks() * v.get_block_size());
+    for (size_t i = 0; i < h.size(); i++) {
+      const double g = (double)(start * v.get_block_size() + i);
+      h[i] = std::sin(0.37 * g + 0.1) * (1.0 + 1e-3 * g) / 3.0;
+    }
+    gpuErrchk(cudaMemcpy(v.get_d_vec(), h.data(), h.size() * sizeof(double),
+                         cudaMemcpyHostToDevice));
+  }
+  v.init_vec();
+}
+
+// Rank 0: the two files must hold the same dataset "vec" (shape, type, data)
+// and the same attributes (names, types, shapes, values).
+static void expect_same_vec_file(const std::string &a, const std::string &b) {
+  using namespace HighFive;
+  File fa(a, File::ReadOnly), fb(b, File::ReadOnly);
+  ASSERT_EQ(fa.listObjectNames(), fb.listObjectNames());
+  auto da = fa.getDataSet("vec"), db = fb.getDataSet("vec");
+  ASSERT_EQ(da.getDimensions(), db.getDimensions());
+  ASSERT_GT(H5Tequal(da.getDataType().getId(), db.getDataType().getId()), 0);
+  std::vector<double> va, vb;
+  da.read(va);
+  db.read(vb);
+  ASSERT_EQ(va.size(), vb.size());
+  ASSERT_EQ(0, std::memcmp(va.data(), vb.data(), va.size() * sizeof(double)));
+  auto na = da.listAttributeNames(), nb = db.listAttributeNames();
+  std::sort(na.begin(), na.end());
+  std::sort(nb.begin(), nb.end());
+  ASSERT_EQ(na, nb);
+  for (const auto &n : na) {
+    auto aa = da.getAttribute(n), ab = db.getAttribute(n);
+    ASSERT_GT(H5Tequal(aa.getDataType().getId(), ab.getDataType().getId()), 0)
+        << n;
+    ASSERT_EQ(aa.getSpace().getDimensions(), ab.getSpace().getDimensions())
+        << n;
+    long long xa, xb;
+    aa.read(xa);
+    ab.read(xb);
+    ASSERT_EQ(xa, xb) << n;
+  }
+}
+
+TEST_F(VectorTest, WriteToFileMatchesCollective) {
+  // Uneven slabs for "col" (289 blocks over proc_cols ranks).
+  const std::string fnew = "test_vec_io_new.h5", fold = "test_vec_io_old.h5";
+  for (std::string rc : {"col", "row"}) {
+    for (bool soti : {true, false}) {
+      const int nb = (rc == "col") ? 289 : 15;
+      const int bs = 10;
+      const bool qoi = (rc == "row") && soti;
+      const int cs = (rc == "col") ? 12443 : 0;
+      Vector x(*comm, nb, bs, rc, true, soti);
+      fill_global_pattern(x, *comm);
+      if (cs != 0)
+        x.set_checksum(cs);
+
+      set_vec_collective_io(false);
+      x.save(fnew, qoi);
+      set_vec_collective_io(true);
+      x.save(fold, qoi);
+      set_vec_collective_io(false);
+      MPICHECK(MPI_Barrier(MPI_COMM_WORLD));
+      if (comm->get_world_rank() == 0)
+        expect_same_vec_file(fold, fnew);
+
+      const std::vector<double> ref = host_copy(x);
+      for (const std::string &f : {fnew, fold}) {
+        for (bool coll : {false, true}) {
+          Vector y(*comm, nb, bs, rc, true, soti);
+          set_vec_collective_io(coll);
+          y.init_vec_from_file(f, cs, qoi);
+          set_vec_collective_io(false);
+          const std::vector<double> got = host_copy(y);
+          ASSERT_EQ(got.size(), ref.size());
+          ASSERT_EQ(0, std::memcmp(got.data(), ref.data(),
+                                   ref.size() * sizeof(double)))
+              << rc << " soti=" << soti << " file=" << f << " coll=" << coll;
+          if (y.on_grid() && cs != 0)
+            ASSERT_EQ(y.get_checksum(), cs);
+        }
+      }
+      MPICHECK(MPI_Barrier(MPI_COMM_WORLD));
+    }
+  }
+}
+
+TEST_F(VectorTest, ReadFromChunkedFileFallback) {
+  // A chunked dataset cannot be read with pread at one offset; the reader
+  // must fall back to an HDF5 hyperslab read and give the same data.
+  const std::string fname = "test_vec_io_chunked.h5";
+  const int nb = 37, bs = 6;
+  const size_t n = (size_t)nb * bs;
+  std::vector<double> all(n);
+  for (size_t i = 0; i < n; i++)
+    all[i] = std::cos(0.11 * i) / 7.0;
+  if (comm->get_world_rank() == 0) {
+    using namespace HighFive;
+    File file(fname, File::Overwrite);
+    DataSetCreateProps props;
+    props.add(Chunking(std::vector<hsize_t>{50}));
+    auto ds = file.createDataSet<double>("vec", DataSpace({n}), props);
+    ds.write(all);
+    ds.createAttribute<int>("n_param", nb);
+    ds.createAttribute<int>("param_steps", bs);
+    ds.createAttribute<int>("reindex", 1);
+  }
+  MPICHECK(MPI_Barrier(MPI_COMM_WORLD));
+  Vector y(*comm, nb, bs, "col", true, true);
+  y.init_vec_from_file(fname);
+  const std::vector<double> got = host_copy(y);
+  if (y.on_grid()) {
+    const size_t start = Utils::get_start_index(nb, comm->get_col_color(),
+                                                comm->get_proc_cols());
+    ASSERT_EQ(0, std::memcmp(got.data(), all.data() + start * bs,
+                             got.size() * sizeof(double)));
   }
 }
 

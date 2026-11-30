@@ -34,6 +34,12 @@ private:
 
   // void switch_ordering(); /**< Switch the ordering of the vector. */
 
+  /** Collective MPI-IO versions of init_vec_from_file() / save(), used when
+   * FFTMATVEC_VEC_COLLECTIVE_IO=1. */
+  void init_vec_from_file_collective(std::string filename, int checksum,
+                                     bool QoI);
+  void save_collective(std::string filename, bool QoI);
+
 public:
   Comm &comm; /**< Reference to the communication object. */
   /**
@@ -484,6 +490,11 @@ public:
 
   /**
    * @brief Initializes the vector from a file.
+   *
+   * Each rank reads its own slab independently (pread at the dataset offset,
+   * FFTMATVEC_IO_THREADS threads, default 8); FFTMATVEC_VEC_COLLECTIVE_IO=1
+   * selects the previous collective MPI-IO reader. Collective over the
+   * vector's grid communicator.
    * @param filename The name of the file.
    * @param checksum Checksum for the vector (if applicable).
    * @param QoI Flag indicating whether the vector is a quantity of interest or
@@ -577,6 +588,12 @@ public:
 
   /**
    * @brief Saves the vector to a file (HDF5 format).
+   *
+   * The first rank of the grid communicator creates the file, dataset and
+   * attributes; every rank then writes its slab with pwrite and fsyncs
+   * (FFTMATVEC_IO_THREADS threads, default 8). FFTMATVEC_VEC_COLLECTIVE_IO=1
+   * selects the previous collective MPI-IO writer. Collective over the
+   * vector's grid communicator; the file is complete when the call returns.
    * @param filename The name of the file.
    * @param QoI Flag indicating whether the vector is a quantity of interest
    * vector.
