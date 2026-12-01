@@ -7,6 +7,10 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
+#include <climits>
+#include <map>
+#include <string>
 #include <fcntl.h>
 #include <hdf5.h>
 #include <unistd.h>
@@ -170,7 +174,32 @@ Matrix::Matrix(Comm &comm, std::string path, std::string aux_path, bool QoI, con
     if (comm.get_world_rank() == 0)
         printf("Initialized matrix from %s\n", path.c_str());
 
+    // The auxiliary matrix is the primary one (e.g. F F^* products): share the device
+    // copy instead of loading and storing the same operator twice. Products are
+    // bit-identical. FFTMATVEC_SHARE_AUX=0 restores the separate copy.
+    bool share_aux = false;
     if (aux_path != "")
+    {
+        const char *env = std::getenv("FFTMATVEC_SHARE_AUX");
+        if (!(env && std::string(env) == "0"))
+        {
+            char *p1 = realpath(path.c_str(), nullptr);
+            char *p2 = realpath(aux_path.c_str(), nullptr);
+            share_aux = (p1 && p2 && std::strcmp(p1, p2) == 0);
+            free(p1);
+            free(p2);
+        }
+    }
+    if (share_aux)
+    {
+        mat_freq_TOSI_aux = mat_freq_TOSI;
+        mat_freq_TOSI_aux_F = mat_freq_TOSI_F;
+        has_mat_freq_TOSI_aux = true;
+        aux_shared = true;
+        if (comm.get_world_rank() == 0)
+            printf("Aux matrix %s is the primary matrix: sharing the device copy\n", aux_path.c_str());
+    }
+    else if (aux_path != "")
     {
         std::string aux_meta_filename = aux_path + "/binary/meta_adj";
         std::string aux_prefix = read_meta(aux_meta_filename, QoI, true);
@@ -191,6 +220,7 @@ Matrix::Matrix(Comm &comm, std::string path, std::string aux_path, bool QoI, con
 
 Matrix::~Matrix()
 {
+    free_matmat_resources();
     cufftSafeCall(cufftDestroy(forward_plan));
     cufftSafeCall(cufftDestroy(inverse_plan));
     gpuErrchk(cudaFree(col_vec_pad));
@@ -211,14 +241,14 @@ Matrix::~Matrix()
 
     if (initialized)
         gpuErrchk(cudaFree(mat_freq_TOSI));
-    if (has_mat_freq_TOSI_aux && initialized)
+    if (has_mat_freq_TOSI_aux && initialized && !aux_shared)
         gpuErrchk(cudaFree(mat_freq_TOSI_aux));
 
     if (p_config.sbgemv == Precision::SINGLE)
     {
         if (initialized)
             gpuErrchk(cudaFree(mat_freq_TOSI_F));
-        if (has_mat_freq_TOSI_aux && initialized)
+        if (has_mat_freq_TOSI_aux && initialized && !aux_shared)
             gpuErrchk(cudaFree(mat_freq_TOSI_aux_F));
     }
 
@@ -1672,4 +1702,430 @@ void Matrix::compute_matvec(double *out_vec, double *in_vec, const MatvecConfig 
         (*tl2)[ProfilerTimes::TOT].stop();
 #endif
     }
+}
+
+//============================================================================//
+//                 Multi-right-hand-side (matmat) application                 //
+//============================================================================//
+
+namespace
+{
+bool matmat_env_flag(const char *name)
+{
+    const char *env = std::getenv(name);
+    return env && std::string(env) != "0" && std::string(env) != "";
+}
+
+void make_batched_plan(cufftHandle *plan, int padded_size, int batch, cufftType_t type,
+                       bool forward, size_t *work_size)
+{
+    fft_int_t n[1] = {(fft_int_t)padded_size};
+    fft_int_t inembed[] = {0};
+    fft_int_t onembed[] = {0};
+    const fft_int_t rdist = padded_size, cdist = padded_size / 2 + 1;
+    cufftSafeCall(cufftCreate(plan));
+    cufftSafeCall(cufftSetAutoAllocation(*plan, 0));
+#if !INDICES_64_BIT
+    if (forward)
+        cufftSafeCall(cufftMakePlanMany(*plan, 1, n, inembed, 1, rdist, onembed, 1, cdist, type,
+                                        batch, work_size));
+    else
+        cufftSafeCall(cufftMakePlanMany(*plan, 1, n, onembed, 1, cdist, inembed, 1, rdist, type,
+                                        batch, work_size));
+#else
+    if (forward)
+        cufftSafeCall(cufftMakePlanMany64(*plan, 1, n, inembed, 1, rdist, onembed, 1, cdist,
+                                          type, batch, work_size));
+    else
+        cufftSafeCall(cufftMakePlanMany64(*plan, 1, n, onembed, 1, cdist, inembed, 1, rdist,
+                                          type, batch, work_size));
+#endif
+}
+
+// C_k = op(A_k) B_k for every frequency k. A_k is num_rows x num_cols (column-major,
+// lda = num_rows); B_k holds nrhs input vectors of length in_len back to back, C_k nrhs
+// output vectors of length out_len. Returns true if C was written transposed instead,
+// i.e. as [freq][num_rows][nrhs] (non-conjugate products with nrhs > 1: cuBLAS runs the
+// C^T = B^T A^T formulation of these short-and-wide products about 1.5x faster than the
+// direct one on A100; FFTMATVEC_MATMAT_NN=1 uses the direct one).
+bool sbgemm_rhs(const ComplexD *A, const ComplexD *B, ComplexD *C, int num_rows, int num_cols,
+                int nrhs, int n_freq, bool conjugate, bool per_rhs_gemv, cublasHandle_t handle,
+                cudaStream_t s)
+{
+    const ComplexD one = {1.0, 0.0}, zero = {0.0, 0.0};
+    const int in_len = conjugate ? num_rows : num_cols;
+    const int out_len = conjugate ? num_cols : num_rows;
+    const long long strideA = (long long)num_rows * num_cols;
+    cublasSafeCall(cublasSetStream(handle, s));
+    if (nrhs == 1 || per_rhs_gemv)
+    {
+        // Same call as Utils::sbgemv, one per right-hand side (bit-identical to matvec).
+        for (int j = 0; j < nrhs; j++)
+            cublasSafeCall(cublasZgemvStridedBatched(
+                handle, conjugate ? CUBLAS_OP_C : CUBLAS_OP_N, num_rows, num_cols, &one, A,
+                num_rows, strideA, B + (size_t)j * in_len, 1, (long long)in_len * nrhs, &zero,
+                C + (size_t)j * out_len, 1, (long long)out_len * nrhs, n_freq));
+        return false;
+    }
+    if (!conjugate && num_rows <= 65535 && !matmat_env_flag("FFTMATVEC_MATMAT_NN"))
+    {
+        cublasSafeCall(cublasZgemmStridedBatched(
+            handle, CUBLAS_OP_T, CUBLAS_OP_T, nrhs, num_rows, num_cols, &one, B, num_cols,
+            (long long)num_cols * nrhs, A, num_rows, strideA, &zero, C, nrhs,
+            (long long)num_rows * nrhs, n_freq));
+        return true;
+    }
+    cublasSafeCall(cublasZgemmStridedBatched(
+        handle, conjugate ? CUBLAS_OP_C : CUBLAS_OP_N, CUBLAS_OP_N, out_len, nrhs, in_len, &one, A,
+        num_rows, strideA, B, in_len, (long long)in_len * nrhs, &zero, C, out_len,
+        (long long)out_len * nrhs, n_freq));
+    return false;
+}
+} // namespace
+
+size_t Matrix::matmat_bytes_per_rhs() const
+{
+    const size_t n_freq = padded_size / 2 + 1;
+    const size_t blocks = (size_t)num_rows + num_cols;
+    // freq + (pad aliased with TOSI); the unpadded buffers are only allocated when a rank
+    // has no caller-provided input/output and are not counted.
+    size_t bytes = blocks * (n_freq * sizeof(ComplexD) +
+                             std::max(padded_size * sizeof(double), n_freq * sizeof(ComplexD)));
+    // cuFFT work area of the batched plans (FFTMATVEC_MATMAT_BATCHED_FFT=1): about one
+    // complex array of the largest side.
+    if (matmat_env_flag("FFTMATVEC_MATMAT_BATCHED_FFT"))
+        bytes += (size_t)std::max(num_rows, num_cols) * n_freq * sizeof(ComplexD);
+    return bytes;
+}
+
+int Matrix::matmat_max_nrhs(int requested, size_t reserve_bytes)
+{
+    if (requested < 1)
+        requested = 1;
+    size_t free_b = 0, total_b = 0;
+    gpuErrchk(cudaMemGetInfo(&free_b, &total_b));
+    // Memory already held by the matmat buffers can be reused.
+    size_t have = (size_t)mm_capacity * matmat_bytes_per_rhs();
+    size_t avail = free_b + have;
+    avail = (avail > reserve_bytes) ? avail - reserve_bytes : 0;
+    long long fit = (long long)(avail / matmat_bytes_per_rhs());
+    int n = (int)std::max(1LL, std::min((long long)requested, fit));
+    MPICHECK(MPI_Allreduce(MPI_IN_PLACE, &n, 1, MPI_INT, MPI_MIN, comm.get_global_comm()));
+    return n;
+}
+
+void Matrix::free_matmat_resources()
+{
+    for (auto &kv : mm_plans)
+    {
+        cufftSafeCall(cufftDestroy(kv.second.fwd_col));
+        cufftSafeCall(cufftDestroy(kv.second.inv_col));
+        cufftSafeCall(cufftDestroy(kv.second.fwd_row));
+        cufftSafeCall(cufftDestroy(kv.second.inv_row));
+    }
+    mm_plans.clear();
+    gpuErrchk(cudaFree(mm_col_unpad));
+    gpuErrchk(cudaFree(mm_row_unpad));
+    gpuErrchk(cudaFree(mm_col_tosi)); // also mm_col_pad
+    gpuErrchk(cudaFree(mm_row_tosi)); // also mm_row_pad
+    gpuErrchk(cudaFree(mm_col_freq));
+    gpuErrchk(cudaFree(mm_row_freq));
+    gpuErrchk(cudaFree(mm_fft_work));
+    mm_col_unpad = mm_col_pad = mm_row_unpad = mm_row_pad = nullptr;
+    mm_col_freq = mm_col_tosi = mm_row_freq = mm_row_tosi = nullptr;
+    mm_fft_work = nullptr;
+    mm_fft_work_size = 0;
+    mm_capacity = 0;
+    mm_unpad_capacity = 0;
+}
+
+void Matrix::reserve_matmat_buffers(int nrhs)
+{
+    if (nrhs <= mm_capacity)
+        return;
+    gpuErrchk(cudaStreamSynchronize(comm.get_stream()));
+    gpuErrchk(cudaFree(mm_col_tosi));
+    gpuErrchk(cudaFree(mm_row_tosi));
+    gpuErrchk(cudaFree(mm_col_freq));
+    gpuErrchk(cudaFree(mm_row_freq));
+    const size_t n_freq = padded_size / 2 + 1;
+    const size_t nc = (size_t)num_cols * nrhs, nr = (size_t)num_rows * nrhs;
+    const size_t per_block = std::max(padded_size * sizeof(double), n_freq * sizeof(ComplexD));
+    gpuErrchk(cudaMalloc((void **)&mm_col_tosi, nc * per_block));
+    gpuErrchk(cudaMalloc((void **)&mm_row_tosi, nr * per_block));
+    mm_col_pad = reinterpret_cast<double *>(mm_col_tosi);
+    mm_row_pad = reinterpret_cast<double *>(mm_row_tosi);
+    gpuErrchk(cudaMalloc((void **)&mm_col_freq, nc * n_freq * sizeof(ComplexD)));
+    gpuErrchk(cudaMalloc((void **)&mm_row_freq, nr * n_freq * sizeof(ComplexD)));
+    mm_capacity = nrhs;
+}
+
+void Matrix::reserve_matmat_unpad(int nrhs)
+{
+    if (nrhs <= mm_unpad_capacity)
+        return;
+    gpuErrchk(cudaStreamSynchronize(comm.get_stream()));
+    gpuErrchk(cudaFree(mm_col_unpad));
+    gpuErrchk(cudaFree(mm_row_unpad));
+    gpuErrchk(cudaMalloc((void **)&mm_col_unpad, (size_t)num_cols * nrhs * block_size * sizeof(double)));
+    gpuErrchk(cudaMalloc((void **)&mm_row_unpad, (size_t)num_rows * nrhs * block_size * sizeof(double)));
+    mm_unpad_capacity = nrhs;
+}
+
+const Matrix::MatmatPlans &Matrix::get_matmat_plans(int nrhs)
+{
+    auto it = mm_plans.find(nrhs);
+    if (it != mm_plans.end())
+        return it->second;
+    MatmatPlans p;
+    size_t ws[4] = {0, 0, 0, 0};
+    make_batched_plan(&p.fwd_col, padded_size, num_cols * nrhs, CUFFT_D2Z, true, &ws[0]);
+    make_batched_plan(&p.inv_col, padded_size, num_cols * nrhs, CUFFT_Z2D, false, &ws[1]);
+    make_batched_plan(&p.fwd_row, padded_size, num_rows * nrhs, CUFFT_D2Z, true, &ws[2]);
+    make_batched_plan(&p.inv_row, padded_size, num_rows * nrhs, CUFFT_Z2D, false, &ws[3]);
+    const size_t need = std::max(std::max(ws[0], ws[1]), std::max(ws[2], ws[3]));
+    cudaStream_t s = comm.get_stream();
+    if (need > mm_fft_work_size)
+    {
+        gpuErrchk(cudaStreamSynchronize(s));
+        gpuErrchk(cudaFree(mm_fft_work));
+        gpuErrchk(cudaMalloc(&mm_fft_work, need));
+        mm_fft_work_size = need;
+        for (auto &kv : mm_plans)
+            for (cufftHandle h : {kv.second.fwd_col, kv.second.inv_col, kv.second.fwd_row,
+                                  kv.second.inv_row})
+                cufftSafeCall(cufftSetWorkArea(h, mm_fft_work));
+    }
+    for (cufftHandle h : {p.fwd_col, p.inv_col, p.fwd_row, p.inv_row})
+    {
+        cufftSafeCall(cufftSetWorkArea(h, mm_fft_work));
+        cufftSafeCall(cufftSetStream(h, s));
+    }
+    return mm_plans.emplace(nrhs, p).first->second;
+}
+
+void Matrix::reserve_matmat(int nrhs)
+{
+    reserve_matmat_buffers(nrhs);
+    if (matmat_env_flag("FFTMATVEC_MATMAT_BATCHED_FFT"))
+        get_matmat_plans(nrhs);
+}
+
+void Matrix::compute_matmat(double *out_vec, const double *in_vec_c, int nrhs,
+                            const MatvecConfig &config)
+{
+    const bool full = config.full;
+    const bool conjugate = config.transpose;
+    const bool use_aux_mat = config.use_aux_mat;
+    const unsigned int vec_in_len = (conjugate) ? num_rows : num_cols;
+    const unsigned int vec_out_len = (conjugate) ? num_cols : num_rows;
+    const int n_freq = padded_size / 2 + 1;
+    // FFTMATVEC_MATMAT_EXACT=1: one ZGEMV and one NCCL reduction per right-hand side, so
+    // that every result is bit-identical to a matvec (NCCL's per-element summation order
+    // depends on the message size).
+    const bool per_rhs_gemv = matmat_env_flag("FFTMATVEC_MATMAT_EXACT");
+    // FFTs: by default one execution of the matvec plan per right-hand side, which gives
+    // the matvec's FFT results exactly (cuFFT may pick a different algorithm, and so
+    // round differently, for a larger batch). FFTMATVEC_MATMAT_BATCHED_FFT=1 uses one
+    // plan over all right-hand sides instead.
+    const bool batched_fft = matmat_env_flag("FFTMATVEC_MATMAT_BATCHED_FFT");
+    MatmatPlans plans;
+    if (batched_fft)
+        plans = get_matmat_plans(nrhs);
+    else
+    {
+        plans.fwd_col = forward_plan;
+        plans.inv_row = inverse_plan;
+        plans.fwd_row = forward_plan_conj;
+        plans.inv_col = inverse_plan_conj;
+    }
+    const int fft_reps = (batched_fft) ? 1 : nrhs;
+    const size_t n_freq_c = padded_size / 2 + 1;
+    // Real (padded) -> complex FFT over len blocks per right-hand side.
+    auto fwd_fft = [&](cufftHandle plan, double *pad, ComplexD *freq, unsigned int len) {
+        for (int j = 0; j < fft_reps; j++)
+            cufftSafeCall(cufftExecD2Z(plan, pad + (size_t)j * len * padded_size,
+                                       freq + (size_t)j * len * n_freq_c));
+    };
+    auto inv_fft = [&](cufftHandle plan, ComplexD *freq, double *pad, unsigned int len) {
+        for (int j = 0; j < fft_reps; j++)
+            cufftSafeCall(cufftExecZ2D(plan, freq + (size_t)j * len * n_freq_c,
+                                       pad + (size_t)j * len * padded_size));
+    };
+
+    double *in_vec = const_cast<double *>(in_vec_c); // broadcast is in place; root only reads
+    double *in_pad = (conjugate) ? mm_row_pad : mm_col_pad;
+    double *out_pad = (conjugate) ? mm_col_pad : mm_row_pad;
+    ComplexD *in_freq = (conjugate) ? mm_row_freq : mm_col_freq;
+    ComplexD *out_freq = (conjugate) ? mm_col_freq : mm_row_freq;
+    ComplexD *in_tosi = (conjugate) ? mm_row_tosi : mm_col_tosi;
+    ComplexD *out_tosi = (conjugate) ? mm_col_tosi : mm_row_tosi;
+    cufftHandle fwd_in = (conjugate) ? plans.fwd_row : plans.fwd_col;
+    cufftHandle inv_out = (conjugate) ? plans.inv_col : plans.inv_row;
+    cufftHandle fwd_out = (conjugate) ? plans.fwd_col : plans.fwd_row;
+    cufftHandle inv_in = (conjugate) ? plans.inv_row : plans.inv_col;
+    // Intermediate (output-side) unpadded result of a full product.
+    double *res_vec = (full) ? ((conjugate) ? mm_col_unpad : mm_row_unpad) : out_vec;
+
+    // Matrix selection as in compute_matvec.
+    const ComplexD *mat1, *mat2;
+    if (full && use_aux_mat)
+    {
+        if (conjugate)
+        {
+            mat1 = (mat_freq_TOSI_aux) ? mat_freq_TOSI_aux : mat_freq_TOSI;
+            mat2 = mat_freq_TOSI;
+        }
+        else
+        {
+            mat1 = mat_freq_TOSI;
+            mat2 = (mat_freq_TOSI_aux) ? mat_freq_TOSI_aux : mat_freq_TOSI;
+        }
+    }
+    else if (use_aux_mat)
+        mat1 = mat2 = mat_freq_TOSI_aux;
+    else
+        mat1 = mat2 = mat_freq_TOSI;
+
+    ncclComm_t comm1 = (conjugate) ? comm.get_gpu_row_comm() : comm.get_gpu_col_comm();
+    ncclComm_t comm2 = (conjugate) ? comm.get_gpu_col_comm() : comm.get_gpu_row_comm();
+    const int comm1_size =
+        (conjugate) ? comm.get_gpu_row_comm_size() : comm.get_gpu_col_comm_size();
+    const int comm2_size =
+        (conjugate) ? comm.get_gpu_col_comm_size() : comm.get_gpu_row_comm_size();
+    cudaStream_t s = comm.get_stream();
+    cublasHandle_t cublasHandle = comm.get_cublasHandle();
+    auto reduce = [&](double *buf, size_t len_per_rhs, ncclComm_t c, bool all) {
+        const int calls = (per_rhs_gemv) ? nrhs : 1;
+        const size_t count = (per_rhs_gemv) ? len_per_rhs : len_per_rhs * nrhs;
+        for (int j = 0; j < calls; j++)
+        {
+            double *p = buf + (size_t)j * count;
+            if (all)
+                NCCLCHECK(ncclAllReduce((const void *)p, (void *)p, count, ncclDouble, ncclSum, c, s));
+            else
+                NCCLCHECK(ncclReduce((const void *)p, (void *)p, count, ncclDouble, ncclSum, 0, c, s));
+        }
+    };
+
+    const size_t in_unpad_len = (size_t)vec_in_len * block_size * nrhs;
+
+    if (comm1_size > 1)
+        NCCLCHECK(ncclBroadcast((const void *)in_vec, (void *)in_vec, in_unpad_len, ncclDouble, 0,
+                                comm1, s));
+    UtilKernels::pad_vector(in_vec, in_pad, vec_in_len * nrhs, padded_size, s);
+    fwd_fft(fwd_in, in_pad, in_freq, vec_in_len);
+    Utils::transpose_2d(Precision::DOUBLE, in_freq, in_tosi, n_freq, vec_in_len * nrhs,
+                        cublasHandle, s);
+    if (sbgemm_rhs(mat1, in_tosi, out_tosi, num_rows, num_cols, nrhs, n_freq, conjugate,
+                   per_rhs_gemv, cublasHandle, s))
+        UtilKernels::permute_kij_to_jik(out_tosi, out_freq, n_freq, vec_out_len, nrhs, s);
+    else
+        Utils::transpose_2d(Precision::DOUBLE, out_tosi, out_freq, vec_out_len * nrhs, n_freq,
+                            cublasHandle, s);
+    inv_fft(inv_out, out_freq, out_pad, vec_out_len);
+    // Full product with a trivial comm2: the unpad -> (no-op allreduce) -> pad round trip
+    // only zeroes the second half of each padded block; do that in place.
+    const bool fuse_repad = full && comm2_size == 1;
+    if (fuse_repad)
+    {
+        gpuErrchk(cudaMemset2DAsync(out_pad + block_size, (size_t)padded_size * sizeof(double), 0,
+                                    (size_t)(padded_size - block_size) * sizeof(double),
+                                    (size_t)vec_out_len * nrhs, s));
+    }
+    else
+        UtilKernels::unpad_repad_vector(out_pad, res_vec, vec_out_len * nrhs, padded_size, true, s);
+
+    if (!full)
+    {
+        if (comm2_size > 1)
+            reduce(res_vec, (size_t)vec_out_len * block_size, comm2, false);
+        return;
+    }
+
+    if (!fuse_repad)
+    {
+        if (comm2_size > 1)
+            reduce(res_vec, (size_t)vec_out_len * block_size, comm2, true);
+        UtilKernels::pad_vector(res_vec, out_pad, vec_out_len * nrhs, padded_size, s);
+    }
+    fwd_fft(fwd_out, out_pad, out_freq, vec_out_len);
+    Utils::transpose_2d(Precision::DOUBLE, out_freq, out_tosi, n_freq, vec_out_len * nrhs,
+                        cublasHandle, s);
+    if (sbgemm_rhs(mat2, out_tosi, in_tosi, num_rows, num_cols, nrhs, n_freq, !conjugate,
+                   per_rhs_gemv, cublasHandle, s))
+        UtilKernels::permute_kij_to_jik(in_tosi, in_freq, n_freq, vec_in_len, nrhs, s);
+    else
+        Utils::transpose_2d(Precision::DOUBLE, in_tosi, in_freq, vec_in_len * nrhs, n_freq,
+                            cublasHandle, s);
+    inv_fft(inv_in, in_freq, in_pad, vec_in_len);
+    UtilKernels::unpad_repad_vector(in_pad, out_vec, vec_in_len * nrhs, padded_size, true, s);
+    if (comm1_size > 1)
+        reduce(out_vec, (size_t)vec_in_len * block_size, comm1, false);
+}
+
+void Matrix::apply_matmat(const double *d_in, double *d_out, int nrhs, bool transpose,
+                          bool use_aux_mat, bool full, bool sync)
+{
+    if (!initialized || nrhs < 1 || (use_aux_mat && !has_mat_freq_TOSI_aux))
+    {
+        if (comm.get_world_rank() == 0)
+            fprintf(stderr, "matmat: matrix not initialized, nrhs < 1, or aux matrix missing.\n");
+        MPICHECK(MPI_Abort(comm.get_global_comm(), 1));
+        exit(1);
+    }
+    MatvecConfig config;
+    config.use_aux_mat = use_aux_mat;
+    config.full = full;
+    config.transpose = transpose;
+
+    const int in_color = (transpose) ? comm.get_col_color() : comm.get_row_color();
+    const int out_color = (transpose) ? ((full) ? comm.get_col_color() : comm.get_row_color())
+                                      : ((full) ? comm.get_row_color() : comm.get_col_color());
+    const unsigned int vec_in_len = (transpose) ? num_rows : num_cols;
+    const unsigned int vec_out_len = (full) ? vec_in_len : ((transpose) ? num_cols : num_rows);
+    const bool in_is_row = transpose;
+    const bool out_is_row = (full) ? transpose : !transpose;
+
+    const bool all_double = p_config.broadcast_and_pad == Precision::DOUBLE &&
+                            p_config.fft == Precision::DOUBLE &&
+                            p_config.sbgemv == Precision::DOUBLE &&
+                            p_config.ifft == Precision::DOUBLE &&
+                            p_config.unpad_and_reduce == Precision::DOUBLE;
+    if (!all_double)
+    {
+        // Mixed precision: run the matvec pipeline once per right-hand side.
+        for (int j = 0; j < nrhs; j++)
+        {
+            double *in_j = (in_color == 0) ? const_cast<double *>(d_in) + (size_t)j * vec_in_len * block_size
+                                           : ((in_is_row) ? row_vec_unpad : col_vec_unpad);
+            double *out_j = (out_color == 0) ? d_out + (size_t)j * vec_out_len * block_size
+                                             : ((out_is_row) ? row_vec_unpad : col_vec_unpad);
+            compute_matvec(out_j, in_j, config);
+        }
+    }
+    else
+    {
+        reserve_matmat_buffers(nrhs);
+        const int comm2_size = (transpose) ? comm.get_gpu_col_comm_size() : comm.get_gpu_row_comm_size();
+        if (in_color != 0 || out_color != 0 || (full && comm2_size > 1))
+            reserve_matmat_unpad(nrhs);
+        const double *in = (in_color == 0) ? d_in : ((in_is_row) ? mm_row_unpad : mm_col_unpad);
+        double *out = (out_color == 0) ? d_out : ((out_is_row) ? mm_row_unpad : mm_col_unpad);
+        compute_matmat(out, in, nrhs, config);
+    }
+    if (sync)
+        gpuErrchk(cudaStreamSynchronize(comm.get_stream()));
+}
+
+void Matrix::matmat(const double *d_in, double *d_out, int nrhs, bool use_aux_mat, bool full,
+                    bool sync)
+{
+    apply_matmat(d_in, d_out, nrhs, false, use_aux_mat, full, sync);
+}
+
+void Matrix::transpose_matmat(const double *d_in, double *d_out, int nrhs, bool use_aux_mat,
+                              bool full, bool sync)
+{
+    apply_matmat(d_in, d_out, nrhs, true, use_aux_mat, full, sync);
 }

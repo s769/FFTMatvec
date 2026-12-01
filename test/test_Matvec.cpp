@@ -3,6 +3,9 @@
 #include "gtest-mpi-listener.hpp"
 #include "shared.hpp"
 #include <gtest/gtest.h>
+#include <cmath>
+#include <cstdlib>
+#include <vector>
 
 int proc_rows, proc_cols;
 
@@ -54,6 +57,168 @@ TEST_F(MatvecTest, FmDTest)
         ASSERT_LT(rel_err, 1e-6);
     }
 
+}
+
+// matmat / transpose_matmat on nrhs packed vectors against nrhs matvecs.
+static void check_matmat(Comm& comm, bool transpose, bool full, bool use_aux, int nrhs,
+    bool per_rhs_gemv)
+{
+    if (per_rhs_gemv)
+        setenv("FFTMATVEC_MATMAT_EXACT", "1", 1);
+    else
+        unsetenv("FFTMATVEC_MATMAT_EXACT");
+    const int glob_cols = 6 * comm.get_proc_cols(), glob_rows = 3 * comm.get_proc_rows();
+    const int block_size = 7;
+    Matrix F(comm, glob_cols, glob_rows, block_size, true);
+    F.init_mat_doubles();
+    F.init_mat_ones(true);
+
+    std::string in_type = transpose ? "output" : "input";
+    std::string out_type = full ? in_type : (transpose ? "input" : "output");
+    Vector x = F.get_vec(in_type);
+    Vector y = F.get_vec(out_type);
+    x.init_vec();
+    y.init_vec();
+    const size_t in_len = (size_t)x.get_num_blocks() * block_size;
+    const size_t out_len = (size_t)y.get_num_blocks() * block_size;
+
+    double *d_X = nullptr, *d_Y = nullptr;
+    std::vector<double> h_X(in_len * nrhs), h_ref(out_len * nrhs), h_Y(out_len * nrhs);
+    for (size_t i = 0; i < h_X.size(); i++)
+        h_X[i] = Utils::generate_double(1000003ULL * comm.get_world_rank() + i) - 1.5;
+    if (x.on_grid()) {
+        gpuErrchk(cudaMalloc(&d_X, h_X.size() * sizeof(double)));
+        gpuErrchk(cudaMemcpy(d_X, h_X.data(), h_X.size() * sizeof(double), cudaMemcpyHostToDevice));
+    }
+    if (y.on_grid())
+        gpuErrchk(cudaMalloc(&d_Y, h_Y.size() * sizeof(double)));
+
+    for (int j = 0; j < nrhs; j++) {
+        if (x.on_grid())
+            gpuErrchk(cudaMemcpy(x.get_d_vec(), d_X + j * in_len, in_len * sizeof(double),
+                cudaMemcpyDeviceToDevice));
+        if (transpose)
+            F.transpose_matvec(x, y, use_aux, full);
+        else
+            F.matvec(x, y, use_aux, full);
+        if (y.on_grid())
+            gpuErrchk(cudaMemcpy(h_ref.data() + j * out_len, y.get_d_vec(),
+                out_len * sizeof(double), cudaMemcpyDeviceToHost));
+    }
+    if (transpose)
+        F.transpose_matmat(d_X, d_Y, nrhs, use_aux, full);
+    else
+        F.matmat(d_X, d_Y, nrhs, use_aux, full);
+    if (y.on_grid()) {
+        gpuErrchk(cudaMemcpy(h_Y.data(), d_Y, h_Y.size() * sizeof(double), cudaMemcpyDeviceToHost));
+        // Input untouched
+        std::vector<double> h_X2(h_X.size());
+        if (x.on_grid()) {
+            gpuErrchk(cudaMemcpy(h_X2.data(), d_X, h_X.size() * sizeof(double), cudaMemcpyDeviceToHost));
+            ASSERT_EQ(h_X2, h_X);
+        }
+        double num = 0, den = 0;
+        for (size_t i = 0; i < h_Y.size(); i++) {
+            num += (h_Y[i] - h_ref[i]) * (h_Y[i] - h_ref[i]);
+            den += h_ref[i] * h_ref[i];
+        }
+        const char* bf = std::getenv("FFTMATVEC_MATMAT_BATCHED_FFT");
+        const bool batched_fft = bf && std::string(bf) == "1";
+        if ((per_rhs_gemv || nrhs == 1) && !batched_fft)
+            ASSERT_EQ(h_Y, h_ref) << "transpose " << transpose << " full " << full << " aux " << use_aux;
+        else
+            ASSERT_LT(std::sqrt(num / den), 1e-13) << "transpose " << transpose << " full " << full;
+    }
+    if (d_X) gpuErrchk(cudaFree(d_X));
+    if (d_Y) gpuErrchk(cudaFree(d_Y));
+    unsetenv("FFTMATVEC_MATMAT_EXACT");
+}
+
+TEST_F(MatvecTest, MatmatMatchesMatvec)
+{
+    for (int t = 0; t < 2; t++)
+        for (int f = 0; f < 2; f++)
+            for (int a = 0; a < 2; a++) {
+                check_matmat(*comm, t, f, a, 1, false);
+                check_matmat(*comm, t, f, a, 4, true);
+                check_matmat(*comm, t, f, a, 5, false);
+                setenv("FFTMATVEC_MATMAT_BATCHED_FFT", "1", 1);
+                check_matmat(*comm, t, f, a, 3, false);
+                unsetenv("FFTMATVEC_MATMAT_BATCHED_FFT");
+            }
+}
+
+TEST_F(MatvecTest, MatmatPlansAndBufferGrowth)
+{
+    // Different nrhs on one Matrix (cached batched plans, growing buffers and cuFFT work
+    // area) stay consistent.
+    setenv("FFTMATVEC_MATMAT_BATCHED_FFT", "1", 1);
+    Matrix F(*comm, 4 * comm->get_proc_cols(), 2 * comm->get_proc_rows(), 5, true);
+    F.init_mat_doubles();
+    Vector x = F.get_vec("output");
+    Vector y = F.get_vec("output");
+    x.init_vec();
+    y.init_vec();
+    const size_t len = (size_t)x.get_num_blocks() * 5;
+    double *d_X = nullptr, *d_Y = nullptr;
+    std::vector<double> h_X(len * 6);
+    for (size_t i = 0; i < h_X.size(); i++)
+        h_X[i] = Utils::generate_double(i + 77);
+    if (x.on_grid()) {
+        gpuErrchk(cudaMalloc(&d_X, h_X.size() * sizeof(double)));
+        gpuErrchk(cudaMalloc(&d_Y, h_X.size() * sizeof(double)));
+        gpuErrchk(cudaMemcpy(d_X, h_X.data(), h_X.size() * sizeof(double), cudaMemcpyHostToDevice));
+    }
+    std::vector<double> a(len * 2), b(len * 2);
+    F.transpose_matmat(d_X, d_Y, 2, false, true);
+    if (x.on_grid())
+        gpuErrchk(cudaMemcpy(a.data(), d_Y, a.size() * sizeof(double), cudaMemcpyDeviceToHost));
+    F.transpose_matmat(d_X, d_Y, 6, false, true);
+    F.transpose_matmat(d_X, d_Y, 2, false, true);
+    if (x.on_grid()) {
+        gpuErrchk(cudaMemcpy(b.data(), d_Y, b.size() * sizeof(double), cudaMemcpyDeviceToHost));
+        ASSERT_EQ(a, b);
+    }
+    ASSERT_GE(F.matmat_max_nrhs(4), 1);
+    unsetenv("FFTMATVEC_MATMAT_BATCHED_FFT");
+    if (d_X) gpuErrchk(cudaFree(d_X));
+    if (d_Y) gpuErrchk(cudaFree(d_Y));
+}
+
+
+TEST_F(MatvecTest, SharedAuxMatchesSeparateCopy)
+{
+    // aux path == primary path: the device copy is shared (FFTMATVEC_SHARE_AUX=0 loads it
+    // twice); products must be bit-identical.
+    std::string path = dirname(__FILE__) + "/data/test_mat/";
+    Matrix A(*comm, path, path);
+    setenv("FFTMATVEC_SHARE_AUX", "0", 1);
+    Matrix B(*comm, path, path);
+    unsetenv("FFTMATVEC_SHARE_AUX");
+    ASSERT_EQ(A.get_mat_freq_TOSI_aux(), A.get_mat_freq_TOSI());
+    ASSERT_NE(B.get_mat_freq_TOSI_aux(), B.get_mat_freq_TOSI());
+    for (int t = 0; t < 2; t++) {
+        Vector x = A.get_vec(t ? "output" : "input");
+        x.init_vec_doubles();
+        Vector y1 = A.get_vec(t ? "output" : "input");
+        Vector y2 = A.get_vec(t ? "output" : "input");
+        y1.init_vec();
+        y2.init_vec();
+        if (t) {
+            A.transpose_matvec(x, y1, true, true);
+            B.transpose_matvec(x, y2, true, true);
+        } else {
+            A.matvec(x, y1, true, true);
+            B.matvec(x, y2, true, true);
+        }
+        if (y1.on_grid()) {
+            const size_t n = (size_t)y1.get_num_blocks() * y1.get_block_size();
+            std::vector<double> a(n), b(n);
+            gpuErrchk(cudaMemcpy(a.data(), y1.get_d_vec(), n * sizeof(double), cudaMemcpyDeviceToHost));
+            gpuErrchk(cudaMemcpy(b.data(), y2.get_d_vec(), n * sizeof(double), cudaMemcpyDeviceToHost));
+            ASSERT_EQ(a, b);
+        }
+    }
 }
 
 

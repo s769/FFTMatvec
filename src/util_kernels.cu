@@ -312,6 +312,34 @@ void UtilKernels::unpad_repad_vector(const T_in *const d_in, T_out *const d_out,
   }
 }
 
+__global__ void permute_kij_to_jik_kernel(const ComplexD *__restrict__ in,
+                                          ComplexD *__restrict__ out, unsigned int n_k,
+                                          unsigned int n_i, unsigned int n_j) {
+  __shared__ ComplexD tile[32][33];
+  const unsigned int k0 = blockIdx.x * 32, j0 = blockIdx.y * 32, i = blockIdx.z;
+  for (unsigned int r = threadIdx.y; r < 32; r += blockDim.y) {
+    const unsigned int k = k0 + r, j = j0 + threadIdx.x;
+    if (k < n_k && j < n_j)
+      tile[r][threadIdx.x] = in[((size_t)k * n_i + i) * n_j + j];
+  }
+  __syncthreads();
+  for (unsigned int r = threadIdx.y; r < 32; r += blockDim.y) {
+    const unsigned int j = j0 + r, k = k0 + threadIdx.x;
+    if (k < n_k && j < n_j)
+      out[((size_t)j * n_i + i) * n_k + k] = tile[threadIdx.x][r];
+  }
+}
+
+void UtilKernels::permute_kij_to_jik(const ComplexD *d_in, ComplexD *d_out,
+                                     unsigned int n_k, unsigned int n_i,
+                                     unsigned int n_j, cudaStream_t s) {
+  if (n_k == 0 || n_i == 0 || n_j == 0)
+    return;
+  dim3 grid((n_k + 31) / 32, (n_j + 31) / 32, n_i), block(32, 8);
+  permute_kij_to_jik_kernel<<<grid, block, 0, s>>>(d_in, d_out, n_k, n_i, n_j);
+  gpuErrchk(cudaPeekAtLastError());
+}
+
 //============================================================================//
 //                      EXPLICIT TEMPLATE INSTANTIATIONS                      //
 //============================================================================//

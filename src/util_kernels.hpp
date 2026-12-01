@@ -287,6 +287,19 @@ void reduce_max(const double *d_in, double *d_out, size_t size,
 void reduce_min(const double *d_in, double *d_out, size_t size,
                 cudaStream_t s);
 
+/**
+ * @brief 3-D permutation out[j][i][k] = in[k][i][j] (complex double).
+ *
+ * Used by the multi-right-hand-side path to go from the [freq][rows][nrhs] output of the
+ * transposed-formulation GEMM to the [nrhs][rows][freq] layout the inverse FFT reads.
+ * Pure data movement.
+ *
+ * @param d_in  Input, dims [n_k][n_i][n_j] (j fastest).
+ * @param d_out Output, dims [n_j][n_i][n_k] (k fastest).
+ */
+void permute_kij_to_jik(const ComplexD *d_in, ComplexD *d_out, unsigned int n_k,
+                        unsigned int n_i, unsigned int n_j, cudaStream_t s);
+
 } // namespace UtilKernels
 
 #endif // __UTIL_KERNELS_H__

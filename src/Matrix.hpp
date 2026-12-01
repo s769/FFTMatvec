@@ -10,6 +10,7 @@
 #include "Vector.hpp"
 #include "shared.hpp"
 #include "precision.hpp"
+#include <map>
 
 class Vector; // forward declaration
 
@@ -76,6 +77,7 @@ private:
     bool initialized = false;                /**< Flag indicating if the matrix is initialized. */
     bool has_mat_freq_TOSI_aux = false;      /**< Flag indicating if the other matrix frequency in TOSI format exists. */
     bool is_QoI = false;                     /**< Flag indicating if the matrix is the p2q map. */
+    bool aux_shared = false;                 /**< The aux matrix aliases the primary matrix (same path). */
     int checksum = 0;                        /**< Checksum for the matrix. */
     /**
      * @brief Reads the meta file to get the matrix dimensions.
@@ -135,6 +137,32 @@ private:
      *
      * */
     void compute_matvec(double *out_vec, double *in_vec, const MatvecConfig &config);
+
+    /** FFT plans of the multi-RHS (matmat) path for one number of right-hand sides. */
+    struct MatmatPlans
+    {
+        cufftHandle fwd_col, inv_col, fwd_row, inv_row;
+    };
+    std::map<int, MatmatPlans> mm_plans; /**< Batched FFT plans, keyed by nrhs. */
+    int mm_capacity = 0;                 /**< nrhs the matmat buffers are sized for. */
+    int mm_unpad_capacity = 0;           /**< nrhs the (lazily allocated) unpadded buffers hold. */
+    double *mm_col_unpad = nullptr;      /**< [nrhs][num_cols][block_size] (only if needed) */
+    double *mm_row_unpad = nullptr;      /**< [nrhs][num_rows][block_size] (only if needed) */
+    // The padded real arrays and the TOSI (frequency-major) arrays of one side are never
+    // live at the same time, so they share one allocation (pad = (double *)tosi).
+    double *mm_col_pad = nullptr;        /**< [nrhs][num_cols][padded_size] */
+    double *mm_row_pad = nullptr;        /**< [nrhs][num_rows][padded_size] */
+    ComplexD *mm_col_freq = nullptr, *mm_col_tosi = nullptr;
+    ComplexD *mm_row_freq = nullptr, *mm_row_tosi = nullptr;
+    void reserve_matmat_unpad(int nrhs);
+    void *mm_fft_work = nullptr;  /**< cuFFT work area shared by all matmat plans. */
+    size_t mm_fft_work_size = 0;
+    void free_matmat_resources();
+    void reserve_matmat_buffers(int nrhs);
+    const MatmatPlans &get_matmat_plans(int nrhs);
+    void compute_matmat(double *out, const double *in, int nrhs, const MatvecConfig &config);
+    void apply_matmat(const double *d_in, double *d_out, int nrhs, bool transpose,
+                      bool use_aux_mat, bool full, bool sync);
 
 public:
     Comm &comm; /**< Reference to the communication object. */
@@ -209,6 +237,52 @@ public:
      * @param full Flag indicating if the matvec is with the full matrix FF* or just F*.
      */
     void transpose_matvec(Vector &x, Vector &y, bool use_aux_mat = false, bool full = false);
+
+    /**
+     * @brief Applies the matrix to nrhs vectors at once: Y = F X (or F^* F X / G F X with
+     * full / use_aux_mat, as in matvec). One broadcast, one batched FFT per stage, one
+     * strided-batched ZGEMM per frequency stack and one reduction serve all right-hand sides.
+     *
+     * Layout: right-hand-side major. On ranks where a Vector of the input (output) type is
+     * on the grid, d_in (d_out) points to nrhs local vectors stored back to back, i.e.
+     * [nrhs][local_num_blocks][block_size] (vector j starts at j * local length). On the
+     * other ranks the pointer is ignored (may be nullptr). d_in is not modified.
+     *
+     * nrhs == 1 runs exactly the matvec arithmetic. For nrhs > 1 the per-frequency products
+     * use ZGEMM instead of ZGEMV and the reductions carry all right-hand sides in one NCCL
+     * call, so results agree with nrhs matvecs to rounding (relative differences of a few
+     * 1e-15), not bitwise. FFTMATVEC_MATMAT_EXACT=1 uses one ZGEMV and one reduction per
+     * right-hand side instead (bit-identical to matvec, about as slow as nrhs matvecs).
+     * The FFTs run the matvec's own plans once per right-hand side (identical results);
+     * FFTMATVEC_MATMAT_BATCHED_FFT=1 uses one batched plan per stage instead (more memory).
+     * Only the all-double precision configuration is batched; other configurations run nrhs
+     * matvec pipelines.
+     *
+     * @param sync If true (default) the call returns after the result is complete; if
+     * false the work is only enqueued on comm.get_stream().
+     */
+    void matmat(const double *d_in, double *d_out, int nrhs, bool use_aux_mat = false,
+                bool full = false, bool sync = true);
+
+    /** @brief Conjugate-transpose counterpart of matmat (layout as in matmat). */
+    void transpose_matmat(const double *d_in, double *d_out, int nrhs, bool use_aux_mat = false,
+                          bool full = false, bool sync = true);
+
+    /**
+     * @brief Device bytes the matmat path needs per right-hand side (buffers plus an
+     * estimate of the cuFFT work area).
+     */
+    size_t matmat_bytes_per_rhs() const;
+
+    /**
+     * @brief Largest nrhs (<= requested) whose matmat buffers fit in the currently free
+     * device memory, keeping `reserve_bytes` free. Collective over the global
+     * communicator (returns the minimum over ranks); at least 1.
+     */
+    int matmat_max_nrhs(int requested, size_t reserve_bytes = (size_t)1 << 30);
+
+    /** @brief Allocate the matmat buffers and plans for nrhs right-hand sides now. */
+    void reserve_matmat(int nrhs);
 
     /**
      * @brief Get an input or output vector compatible with the matrix.
