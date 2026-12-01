@@ -1824,12 +1824,9 @@ void Matrix::free_matmat_resources()
         cufftSafeCall(cufftDestroy(kv.second.inv_row));
     }
     mm_plans.clear();
-    gpuErrchk(cudaFree(mm_col_unpad));
-    gpuErrchk(cudaFree(mm_row_unpad));
-    gpuErrchk(cudaFree(mm_col_tosi)); // also mm_col_pad
-    gpuErrchk(cudaFree(mm_row_tosi)); // also mm_row_pad
-    gpuErrchk(cudaFree(mm_col_freq));
-    gpuErrchk(cudaFree(mm_row_freq));
+    if (mm_ws)
+        gpuErrchk(cudaDeviceSynchronize());
+    mm_ws.reset(); // frees the buffers unless another matrix still shares them
     gpuErrchk(cudaFree(mm_fft_work));
     mm_col_unpad = mm_col_pad = mm_row_unpad = mm_row_pad = nullptr;
     mm_col_freq = mm_col_tosi = mm_row_freq = mm_row_tosi = nullptr;
@@ -1872,37 +1869,76 @@ ncclComm_t Matrix::matmat_reduce_comm(bool row)
     return dup;
 }
 
+void Matrix::grow_workspace(int slot, size_t bytes)
+{
+    if (!mm_ws)
+        mm_ws = std::make_shared<MatmatWorkspace>();
+    if (bytes <= mm_ws->bytes[slot])
+        return;
+    // Another matrix sharing the workspace may still have work queued that uses it.
+    gpuErrchk(cudaDeviceSynchronize());
+    gpuErrchk(cudaFree(mm_ws->buf[slot]));
+    gpuErrchk(cudaMalloc(&mm_ws->buf[slot], bytes));
+    mm_ws->bytes[slot] = bytes;
+}
+
+void Matrix::bind_workspace()
+{
+    if (!mm_ws)
+        return;
+    mm_col_tosi = static_cast<ComplexD *>(mm_ws->buf[0]);
+    mm_row_tosi = static_cast<ComplexD *>(mm_ws->buf[1]);
+    mm_col_pad = static_cast<double *>(mm_ws->buf[0]);
+    mm_row_pad = static_cast<double *>(mm_ws->buf[1]);
+    mm_col_freq = static_cast<ComplexD *>(mm_ws->buf[2]);
+    mm_row_freq = static_cast<ComplexD *>(mm_ws->buf[3]);
+    mm_col_unpad = static_cast<double *>(mm_ws->buf[4]);
+    mm_row_unpad = static_cast<double *>(mm_ws->buf[5]);
+}
+
 void Matrix::reserve_matmat_buffers(int nrhs)
 {
-    if (nrhs <= mm_capacity)
-        return;
-    gpuErrchk(cudaStreamSynchronize(comm.get_stream()));
-    gpuErrchk(cudaFree(mm_col_tosi));
-    gpuErrchk(cudaFree(mm_row_tosi));
-    gpuErrchk(cudaFree(mm_col_freq));
-    gpuErrchk(cudaFree(mm_row_freq));
-    const size_t n_freq = padded_size / 2 + 1;
-    const size_t nc = (size_t)num_cols * nrhs, nr = (size_t)num_rows * nrhs;
-    const size_t per_block = std::max(padded_size * sizeof(double), n_freq * sizeof(ComplexD));
-    gpuErrchk(cudaMalloc((void **)&mm_col_tosi, nc * per_block));
-    gpuErrchk(cudaMalloc((void **)&mm_row_tosi, nr * per_block));
-    mm_col_pad = reinterpret_cast<double *>(mm_col_tosi);
-    mm_row_pad = reinterpret_cast<double *>(mm_row_tosi);
-    gpuErrchk(cudaMalloc((void **)&mm_col_freq, nc * n_freq * sizeof(ComplexD)));
-    gpuErrchk(cudaMalloc((void **)&mm_row_freq, nr * n_freq * sizeof(ComplexD)));
-    mm_capacity = nrhs;
+    if (nrhs > mm_capacity)
+    {
+        const size_t n_freq = padded_size / 2 + 1;
+        const size_t nc = (size_t)num_cols * nrhs, nr = (size_t)num_rows * nrhs;
+        const size_t per_block = std::max(padded_size * sizeof(double), n_freq * sizeof(ComplexD));
+        grow_workspace(0, nc * per_block); // col TOSI, aliased with the padded col array
+        grow_workspace(1, nr * per_block); // row TOSI / padded row array
+        grow_workspace(2, nc * n_freq * sizeof(ComplexD));
+        grow_workspace(3, nr * n_freq * sizeof(ComplexD));
+        mm_capacity = nrhs;
+    }
+    bind_workspace();
 }
 
 void Matrix::reserve_matmat_unpad(int nrhs)
 {
-    if (nrhs <= mm_unpad_capacity)
+    if (nrhs > mm_unpad_capacity)
+    {
+        grow_workspace(4, (size_t)num_cols * nrhs * block_size * sizeof(double));
+        grow_workspace(5, (size_t)num_rows * nrhs * block_size * sizeof(double));
+        mm_unpad_capacity = nrhs;
+    }
+    bind_workspace();
+}
+
+void Matrix::share_matmat_buffers(Matrix &other)
+{
+    if (&other.comm != &comm)
+    {
+        if (comm.get_world_rank() == 0)
+            fprintf(stderr, "share_matmat_buffers: the matrices must use the same Comm.\n");
+        MPICHECK(MPI_Abort(comm.get_global_comm(), 1));
+    }
+    if (&other == this)
         return;
-    gpuErrchk(cudaStreamSynchronize(comm.get_stream()));
-    gpuErrchk(cudaFree(mm_col_unpad));
-    gpuErrchk(cudaFree(mm_row_unpad));
-    gpuErrchk(cudaMalloc((void **)&mm_col_unpad, (size_t)num_cols * nrhs * block_size * sizeof(double)));
-    gpuErrchk(cudaMalloc((void **)&mm_row_unpad, (size_t)num_rows * nrhs * block_size * sizeof(double)));
-    mm_unpad_capacity = nrhs;
+    if (!other.mm_ws)
+        other.mm_ws = std::make_shared<MatmatWorkspace>();
+    gpuErrchk(cudaDeviceSynchronize());
+    mm_ws = other.mm_ws;
+    mm_capacity = 0; // re-reserve: the shared buffers grow to this matrix's need if larger
+    mm_unpad_capacity = 0;
 }
 
 const Matrix::MatmatPlans &Matrix::get_matmat_plans(int nrhs)

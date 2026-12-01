@@ -11,6 +11,7 @@
 #include "shared.hpp"
 #include "precision.hpp"
 #include <map>
+#include <memory>
 
 class Vector; // forward declaration
 
@@ -155,6 +156,20 @@ private:
     ComplexD *mm_col_freq = nullptr, *mm_col_tosi = nullptr;
     ComplexD *mm_row_freq = nullptr, *mm_row_tosi = nullptr;
     void reserve_matmat_unpad(int nrhs);
+    /** Device buffers of the matmat path; may be shared by several matrices (one stream). */
+    struct MatmatWorkspace
+    {
+        void *buf[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+        size_t bytes[6] = {0, 0, 0, 0, 0, 0};
+        ~MatmatWorkspace()
+        {
+            for (void *p : buf)
+                cudaFree(p);
+        }
+    };
+    std::shared_ptr<MatmatWorkspace> mm_ws;
+    void grow_workspace(int slot, size_t bytes);
+    void bind_workspace();
     void *mm_fft_work = nullptr;  /**< cuFFT work area shared by all matmat plans. */
     size_t mm_fft_work_size = 0;
     void free_matmat_resources();
@@ -308,6 +323,14 @@ public:
      * comm.get_stream().
      */
     cudaEvent_t matmat_done_event() { return mm_ev_done; }
+
+    /**
+     * @brief Use the same matmat work buffers as `other` (which must use the same Comm, so
+     * the two matrices' calls are ordered on one stream). The buffers grow to the larger
+     * need of the two; e.g. G F_q^* products then need about half the memory per
+     * right-hand side. Results are unchanged.
+     */
+    void share_matmat_buffers(Matrix &other);
 
     /** @brief Allocate the matmat buffers and plans for nrhs right-hand sides now. */
     void reserve_matmat(int nrhs);

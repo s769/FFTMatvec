@@ -290,6 +290,51 @@ TEST_F(MatvecTest, MatmatAsyncPipelineMatchesSync)
 }
 
 
+TEST_F(MatvecTest, SharedMatmatBuffersMatchOwnBuffers)
+{
+    // Two matrices of different shapes sharing matmat buffers (one grows them in the middle)
+    // give the same results as with their own buffers.
+    const int nrhs = 3;
+    auto run = [&](bool share, std::vector<double>& res) {
+        Matrix A(*comm, 4 * comm->get_proc_cols(), 2 * comm->get_proc_rows(), 6, true);
+        Matrix B(*comm, 4 * comm->get_proc_cols(), 5 * comm->get_proc_rows(), 6, true);
+        A.init_mat_doubles();
+        B.init_mat_ones();
+        if (share)
+            B.share_matmat_buffers(A);
+        Vector qa = A.get_vec("output"), m = A.get_vec("input"), db = B.get_vec("output");
+        qa.init_vec();
+        m.init_vec();
+        db.init_vec();
+        const size_t qa_len = (size_t)qa.get_num_blocks() * 6, m_len = (size_t)m.get_num_blocks() * 6,
+                     db_len = (size_t)db.get_num_blocks() * 6;
+        std::vector<double> h_in(qa_len * nrhs);
+        for (size_t i = 0; i < h_in.size(); i++)
+            h_in[i] = Utils::generate_double(i + 31 * comm->get_row_color()) - 1.0;
+        double *d_in, *d_m, *d_out;
+        gpuErrchk(cudaMalloc(&d_in, h_in.size() * sizeof(double)));
+        gpuErrchk(cudaMalloc(&d_m, m_len * nrhs * sizeof(double)));
+        gpuErrchk(cudaMalloc(&d_out, db_len * nrhs * sizeof(double)));
+        gpuErrchk(cudaMemcpy(d_in, h_in.data(), h_in.size() * sizeof(double), cudaMemcpyHostToDevice));
+        for (int rep = 0; rep < 2; rep++) {
+            // A^* (replicated input) then B (B's row side is larger: grows the shared buffers)
+            A.transpose_matmat(d_in, d_m, nrhs, false, false, false, true);
+            B.matmat(d_m, d_out, nrhs, false, false, true);
+        }
+        res.assign(db_len * nrhs, 0.0);
+        if (db.on_grid())
+            gpuErrchk(cudaMemcpy(res.data(), d_out, res.size() * sizeof(double), cudaMemcpyDeviceToHost));
+        gpuErrchk(cudaFree(d_in));
+        gpuErrchk(cudaFree(d_m));
+        gpuErrchk(cudaFree(d_out));
+    };
+    std::vector<double> own, shared;
+    run(false, own);
+    run(true, shared);
+    ASSERT_EQ(own, shared);
+}
+
+
 int main(int argc, char** argv)
 {
     // Filter out Google Test arguments
