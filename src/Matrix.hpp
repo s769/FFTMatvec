@@ -160,9 +160,20 @@ private:
     void free_matmat_resources();
     void reserve_matmat_buffers(int nrhs);
     const MatmatPlans &get_matmat_plans(int nrhs);
-    void compute_matmat(double *out, const double *in, int nrhs, const MatvecConfig &config);
+    // Overlap of the final reduction with the next application: the
+    // reduction runs on its own stream over a duplicate NCCL communicator, so that the
+    // next call's broadcast and compute do not queue behind it.
+    ncclComm_t mm_red_row = nullptr, mm_red_col = nullptr; /**< duplicates for the reduction */
+    cudaStream_t mm_comm_stream = nullptr;
+    cudaEvent_t mm_ev_main = nullptr, mm_ev_done = nullptr;
+    bool mm_reduce_pending = false;
+    double *mm_out_unpad = nullptr; /**< reduction buffer of ranks without caller output */
+    size_t mm_out_capacity = 0;     /**< doubles */
+    ncclComm_t matmat_reduce_comm(bool row);
+    void compute_matmat(double *out, const double *in, int nrhs, const MatvecConfig &config,
+                        bool overlap, bool skip_broadcast);
     void apply_matmat(const double *d_in, double *d_out, int nrhs, bool transpose,
-                      bool use_aux_mat, bool full, bool sync);
+                      bool use_aux_mat, bool full, bool sync, bool input_on_all_ranks);
 
 public:
     Comm &comm; /**< Reference to the communication object. */
@@ -259,14 +270,22 @@ public:
      * matvec pipelines.
      *
      * @param sync If true (default) the call returns after the result is complete; if
-     * false the work is only enqueued on comm.get_stream().
+     * false the work is only enqueued: on comm.get_stream(), except the final reduction,
+     * which runs on an internal stream over a duplicate communicator so that it overlaps
+     * the next call; matmat_done_event() marks completion (FFTMATVEC_MATMAT_OVERLAP=0 keeps
+     * the reduction on comm.get_stream()). The decision must be the same on all ranks.
      */
     void matmat(const double *d_in, double *d_out, int nrhs, bool use_aux_mat = false,
-                bool full = false, bool sync = true);
+                bool full = false, bool sync = true, bool input_on_all_ranks = false);
 
-    /** @brief Conjugate-transpose counterpart of matmat (layout as in matmat). */
+    /**
+     * @brief Conjugate-transpose counterpart of matmat (layout as in matmat).
+     * @param input_on_all_ranks (both functions) If true, every rank passes the same input
+     * in d_in (e.g. unit vectors each rank generates itself) and the input broadcast is
+     * skipped; results are identical.
+     */
     void transpose_matmat(const double *d_in, double *d_out, int nrhs, bool use_aux_mat = false,
-                          bool full = false, bool sync = true);
+                          bool full = false, bool sync = true, bool input_on_all_ranks = false);
 
     /**
      * @brief Device bytes the matmat path needs per right-hand side (buffers plus an
@@ -280,6 +299,15 @@ public:
      * communicator (returns the minimum over ranks); at least 1.
      */
     int matmat_max_nrhs(int requested, size_t reserve_bytes = (size_t)1 << 30);
+
+    /**
+     * @brief Event recorded when the last matmat / transpose_matmat result is complete.
+     * With sync == false the final reduction may still run on a separate stream after the
+     * call's work on comm.get_stream(); wait on this event (cudaStreamWaitEvent) before
+     * reading the result on another stream. FFTMATVEC_MATMAT_OVERLAP=0 keeps everything on
+     * comm.get_stream().
+     */
+    cudaEvent_t matmat_done_event() { return mm_ev_done; }
 
     /** @brief Allocate the matmat buffers and plans for nrhs right-hand sides now. */
     void reserve_matmat(int nrhs);

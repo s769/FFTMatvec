@@ -3,6 +3,7 @@
 #include "gtest-mpi-listener.hpp"
 #include "shared.hpp"
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <vector>
@@ -84,8 +85,13 @@ static void check_matmat(Comm& comm, bool transpose, bool full, bool use_aux, in
 
     double *d_X = nullptr, *d_Y = nullptr;
     std::vector<double> h_X(in_len * nrhs), h_ref(out_len * nrhs), h_Y(out_len * nrhs);
+    // Same data on all ranks that hold the same slab of x (as after the broadcast).
+    const int slab = transpose ? comm.get_row_color() : comm.get_col_color();
     for (size_t i = 0; i < h_X.size(); i++)
-        h_X[i] = Utils::generate_double(1000003ULL * comm.get_world_rank() + i) - 1.5;
+        h_X[i] = Utils::generate_double(1000003ULL * slab + i) - 1.5;
+    double* d_X_all = nullptr; // the input on every rank (input_on_all_ranks)
+    gpuErrchk(cudaMalloc(&d_X_all, h_X.size() * sizeof(double)));
+    gpuErrchk(cudaMemcpy(d_X_all, h_X.data(), h_X.size() * sizeof(double), cudaMemcpyHostToDevice));
     if (x.on_grid()) {
         gpuErrchk(cudaMalloc(&d_X, h_X.size() * sizeof(double)));
         gpuErrchk(cudaMemcpy(d_X, h_X.data(), h_X.size() * sizeof(double), cudaMemcpyHostToDevice));
@@ -105,12 +111,21 @@ static void check_matmat(Comm& comm, bool transpose, bool full, bool use_aux, in
             gpuErrchk(cudaMemcpy(h_ref.data() + j * out_len, y.get_d_vec(),
                 out_len * sizeof(double), cudaMemcpyDeviceToHost));
     }
+    std::vector<double> h_Y_all(h_Y.size());
+    if (transpose)
+        F.transpose_matmat(d_X_all, d_Y, nrhs, use_aux, full, true, true);
+    else
+        F.matmat(d_X_all, d_Y, nrhs, use_aux, full, true, true);
+    if (y.on_grid())
+        gpuErrchk(cudaMemcpy(h_Y_all.data(), d_Y, h_Y.size() * sizeof(double), cudaMemcpyDeviceToHost));
     if (transpose)
         F.transpose_matmat(d_X, d_Y, nrhs, use_aux, full);
     else
         F.matmat(d_X, d_Y, nrhs, use_aux, full);
+    gpuErrchk(cudaFree(d_X_all));
     if (y.on_grid()) {
         gpuErrchk(cudaMemcpy(h_Y.data(), d_Y, h_Y.size() * sizeof(double), cudaMemcpyDeviceToHost));
+        ASSERT_EQ(h_Y_all, h_Y) << "input_on_all_ranks differs";
         // Input untouched
         std::vector<double> h_X2(h_X.size());
         if (x.on_grid()) {
@@ -218,6 +233,59 @@ TEST_F(MatvecTest, SharedAuxMatchesSeparateCopy)
             gpuErrchk(cudaMemcpy(b.data(), y2.get_d_vec(), n * sizeof(double), cudaMemcpyDeviceToHost));
             ASSERT_EQ(a, b);
         }
+    }
+}
+
+
+TEST_F(MatvecTest, MatmatAsyncPipelineMatchesSync)
+{
+    // Back-to-back sync=false calls (overlapped reductions) on alternating and on reused
+    // output buffers give the same results as synchronous calls.
+    for (int full = 0; full < 2; full++) {
+        Matrix F(*comm, 4 * comm->get_proc_cols(), 3 * comm->get_proc_rows(), 6, true);
+        F.init_mat_doubles();
+        Vector x = F.get_vec("output");
+        Vector y = F.get_vec(full ? "output" : "input");
+        x.init_vec();
+        y.init_vec();
+        const int nrhs = 3, calls = 5;
+        const size_t in_len = (size_t)x.get_num_blocks() * 6, out_len = (size_t)y.get_num_blocks() * 6;
+        double *d_X = nullptr, *d_Y[3] = { nullptr, nullptr, nullptr };
+        std::vector<double> h_X(in_len * nrhs * calls);
+        for (size_t i = 0; i < h_X.size(); i++)
+            h_X[i] = Utils::generate_double(i + 999) - 1.0;
+        if (x.on_grid()) {
+            gpuErrchk(cudaMalloc(&d_X, h_X.size() * sizeof(double)));
+            gpuErrchk(cudaMemcpy(d_X, h_X.data(), h_X.size() * sizeof(double), cudaMemcpyHostToDevice));
+        }
+        if (y.on_grid())
+            for (int k = 0; k < 3; k++)
+                gpuErrchk(cudaMalloc(&d_Y[k], out_len * nrhs * calls * sizeof(double)));
+        // reference: synchronous calls into d_Y[0]
+        for (int c = 0; c < calls; c++)
+            F.transpose_matmat(d_X ? d_X + c * in_len * nrhs : nullptr,
+                d_Y[0] ? d_Y[0] + c * out_len * nrhs : nullptr, nrhs, false, full, true);
+        // asynchronous into distinct slices of d_Y[1]
+        for (int c = 0; c < calls; c++)
+            F.transpose_matmat(d_X ? d_X + c * in_len * nrhs : nullptr,
+                d_Y[1] ? d_Y[1] + c * out_len * nrhs : nullptr, nrhs, false, full, false);
+        gpuErrchk(cudaEventSynchronize(F.matmat_done_event()));
+        // asynchronous, all into the same buffer: last result wins
+        for (int c = 0; c < calls; c++)
+            F.transpose_matmat(d_X ? d_X + c * in_len * nrhs : nullptr, d_Y[2], nrhs, false, full, false);
+        gpuErrchk(cudaEventSynchronize(F.matmat_done_event()));
+        gpuErrchk(cudaDeviceSynchronize());
+        if (y.on_grid()) {
+            std::vector<double> a(out_len * nrhs * calls), b(a.size()), c(out_len * nrhs);
+            gpuErrchk(cudaMemcpy(a.data(), d_Y[0], a.size() * sizeof(double), cudaMemcpyDeviceToHost));
+            gpuErrchk(cudaMemcpy(b.data(), d_Y[1], b.size() * sizeof(double), cudaMemcpyDeviceToHost));
+            gpuErrchk(cudaMemcpy(c.data(), d_Y[2], c.size() * sizeof(double), cudaMemcpyDeviceToHost));
+            ASSERT_EQ(a, b);
+            ASSERT_TRUE(std::equal(c.begin(), c.end(), a.end() - c.size()));
+        }
+        if (d_X) gpuErrchk(cudaFree(d_X));
+        for (int k = 0; k < 3; k++)
+            if (d_Y[k]) gpuErrchk(cudaFree(d_Y[k]));
     }
 }
 

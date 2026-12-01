@@ -1837,6 +1837,39 @@ void Matrix::free_matmat_resources()
     mm_fft_work_size = 0;
     mm_capacity = 0;
     mm_unpad_capacity = 0;
+    if (mm_comm_stream)
+        gpuErrchk(cudaStreamSynchronize(mm_comm_stream));
+    if (mm_red_row)
+        NCCLCHECK(ncclCommDestroy(mm_red_row));
+    if (mm_red_col)
+        NCCLCHECK(ncclCommDestroy(mm_red_col));
+    if (mm_comm_stream)
+        gpuErrchk(cudaStreamDestroy(mm_comm_stream));
+    if (mm_ev_main)
+        gpuErrchk(cudaEventDestroy(mm_ev_main));
+    if (mm_ev_done)
+        gpuErrchk(cudaEventDestroy(mm_ev_done));
+    gpuErrchk(cudaFree(mm_out_unpad));
+    mm_red_row = mm_red_col = nullptr;
+    mm_comm_stream = nullptr;
+    mm_ev_main = mm_ev_done = nullptr;
+    mm_out_unpad = nullptr;
+    mm_out_capacity = 0;
+    mm_reduce_pending = false;
+}
+
+ncclComm_t Matrix::matmat_reduce_comm(bool row)
+{
+    // Collective over the parent communicator (all its ranks reach the same call).
+    ncclComm_t &dup = (row) ? mm_red_row : mm_red_col;
+    if (!dup)
+    {
+        ncclComm_t parent = (row) ? comm.get_gpu_row_comm() : comm.get_gpu_col_comm();
+        int my_rank = 0;
+        NCCLCHECK(ncclCommUserRank(parent, &my_rank));
+        NCCLCHECK(ncclCommSplit(parent, 0, my_rank, &dup, nullptr));
+    }
+    return dup;
 }
 
 void Matrix::reserve_matmat_buffers(int nrhs)
@@ -1912,7 +1945,7 @@ void Matrix::reserve_matmat(int nrhs)
 }
 
 void Matrix::compute_matmat(double *out_vec, const double *in_vec_c, int nrhs,
-                            const MatvecConfig &config)
+                            const MatvecConfig &config, bool overlap, bool skip_broadcast)
 {
     const bool full = config.full;
     const bool conjugate = config.transpose;
@@ -1995,22 +2028,54 @@ void Matrix::compute_matmat(double *out_vec, const double *in_vec_c, int nrhs,
         (conjugate) ? comm.get_gpu_col_comm_size() : comm.get_gpu_row_comm_size();
     cudaStream_t s = comm.get_stream();
     cublasHandle_t cublasHandle = comm.get_cublasHandle();
-    auto reduce = [&](double *buf, size_t len_per_rhs, ncclComm_t c, bool all) {
+    auto reduce = [&](double *buf, size_t len_per_rhs, ncclComm_t c, bool all,
+                      cudaStream_t st) {
         const int calls = (per_rhs_gemv) ? nrhs : 1;
         const size_t count = (per_rhs_gemv) ? len_per_rhs : len_per_rhs * nrhs;
         for (int j = 0; j < calls; j++)
         {
             double *p = buf + (size_t)j * count;
             if (all)
-                NCCLCHECK(ncclAllReduce((const void *)p, (void *)p, count, ncclDouble, ncclSum, c, s));
+                NCCLCHECK(ncclAllReduce((const void *)p, (void *)p, count, ncclDouble, ncclSum, c, st));
             else
-                NCCLCHECK(ncclReduce((const void *)p, (void *)p, count, ncclDouble, ncclSum, 0, c, s));
+                NCCLCHECK(ncclReduce((const void *)p, (void *)p, count, ncclDouble, ncclSum, 0, c, st));
         }
     };
 
     const size_t in_unpad_len = (size_t)vec_in_len * block_size * nrhs;
+    if (!mm_ev_done)
+    {
+        gpuErrchk(cudaEventCreateWithFlags(&mm_ev_main, cudaEventDisableTiming));
+        gpuErrchk(cudaEventCreateWithFlags(&mm_ev_done, cudaEventDisableTiming));
+    }
+    // Before the final result is written: the previous call's overlapped reduction must
+    // have finished reading its buffer (it may be the same one).
+    auto wait_previous_reduce = [&]() {
+        if (mm_reduce_pending)
+            gpuErrchk(cudaStreamWaitEvent(s, mm_ev_done, 0));
+        mm_reduce_pending = false;
+    };
+    // Final reduction of the result to rank 0 of `c` (row communicator if c_is_row).
+    auto final_reduce = [&](double *buf, size_t len_per_rhs, bool c_is_row, int c_size) {
+        if (c_size > 1 && overlap)
+        {
+            if (!mm_comm_stream)
+                gpuErrchk(cudaStreamCreateWithFlags(&mm_comm_stream, cudaStreamNonBlocking));
+            ncclComm_t dup = matmat_reduce_comm(c_is_row);
+            gpuErrchk(cudaEventRecord(mm_ev_main, s));
+            gpuErrchk(cudaStreamWaitEvent(mm_comm_stream, mm_ev_main, 0));
+            reduce(buf, len_per_rhs, dup, false, mm_comm_stream);
+            gpuErrchk(cudaEventRecord(mm_ev_done, mm_comm_stream));
+            mm_reduce_pending = true;
+            return;
+        }
+        if (c_size > 1)
+            reduce(buf, len_per_rhs, (c_is_row) ? comm.get_gpu_row_comm() : comm.get_gpu_col_comm(),
+                   false, s);
+        gpuErrchk(cudaEventRecord(mm_ev_done, s));
+    };
 
-    if (comm1_size > 1)
+    if (comm1_size > 1 && !skip_broadcast)
         NCCLCHECK(ncclBroadcast((const void *)in_vec, (void *)in_vec, in_unpad_len, ncclDouble, 0,
                                 comm1, s));
     UtilKernels::pad_vector(in_vec, in_pad, vec_in_len * nrhs, padded_size, s);
@@ -2027,6 +2092,8 @@ void Matrix::compute_matmat(double *out_vec, const double *in_vec_c, int nrhs,
     // Full product with a trivial comm2: the unpad -> (no-op allreduce) -> pad round trip
     // only zeroes the second half of each padded block; do that in place.
     const bool fuse_repad = full && comm2_size == 1;
+    if (!full)
+        wait_previous_reduce();
     if (fuse_repad)
     {
         gpuErrchk(cudaMemset2DAsync(out_pad + block_size, (size_t)padded_size * sizeof(double), 0,
@@ -2038,15 +2105,14 @@ void Matrix::compute_matmat(double *out_vec, const double *in_vec_c, int nrhs,
 
     if (!full)
     {
-        if (comm2_size > 1)
-            reduce(res_vec, (size_t)vec_out_len * block_size, comm2, false);
+        final_reduce(res_vec, (size_t)vec_out_len * block_size, !conjugate, comm2_size);
         return;
     }
 
     if (!fuse_repad)
     {
         if (comm2_size > 1)
-            reduce(res_vec, (size_t)vec_out_len * block_size, comm2, true);
+            reduce(res_vec, (size_t)vec_out_len * block_size, comm2, true, s);
         UtilKernels::pad_vector(res_vec, out_pad, vec_out_len * nrhs, padded_size, s);
     }
     fwd_fft(fwd_out, out_pad, out_freq, vec_out_len);
@@ -2059,13 +2125,13 @@ void Matrix::compute_matmat(double *out_vec, const double *in_vec_c, int nrhs,
         Utils::transpose_2d(Precision::DOUBLE, in_tosi, in_freq, vec_in_len * nrhs, n_freq,
                             cublasHandle, s);
     inv_fft(inv_in, in_freq, in_pad, vec_in_len);
+    wait_previous_reduce();
     UtilKernels::unpad_repad_vector(in_pad, out_vec, vec_in_len * nrhs, padded_size, true, s);
-    if (comm1_size > 1)
-        reduce(out_vec, (size_t)vec_in_len * block_size, comm1, false);
+    final_reduce(out_vec, (size_t)vec_in_len * block_size, conjugate, comm1_size);
 }
 
 void Matrix::apply_matmat(const double *d_in, double *d_out, int nrhs, bool transpose,
-                          bool use_aux_mat, bool full, bool sync)
+                          bool use_aux_mat, bool full, bool sync, bool input_on_all_ranks)
 {
     if (!initialized || nrhs < 1 || (use_aux_mat && !has_mat_freq_TOSI_aux))
     {
@@ -2079,7 +2145,8 @@ void Matrix::apply_matmat(const double *d_in, double *d_out, int nrhs, bool tran
     config.full = full;
     config.transpose = transpose;
 
-    const int in_color = (transpose) ? comm.get_col_color() : comm.get_row_color();
+    const int in_color =
+        (input_on_all_ranks) ? 0 : ((transpose) ? comm.get_col_color() : comm.get_row_color());
     const int out_color = (transpose) ? ((full) ? comm.get_col_color() : comm.get_row_color())
                                       : ((full) ? comm.get_row_color() : comm.get_col_color());
     const unsigned int vec_in_len = (transpose) ? num_rows : num_cols;
@@ -2110,22 +2177,51 @@ void Matrix::apply_matmat(const double *d_in, double *d_out, int nrhs, bool tran
         const int comm2_size = (transpose) ? comm.get_gpu_col_comm_size() : comm.get_gpu_row_comm_size();
         if (in_color != 0 || out_color != 0 || (full && comm2_size > 1))
             reserve_matmat_unpad(nrhs);
+        const char *ov = std::getenv("FFTMATVEC_MATMAT_OVERLAP");
+        // Must be the same decision on every rank (the reduction communicator differs).
+        const bool overlap = !(ov && std::string(ov) == "0");
         const double *in = (in_color == 0) ? d_in : ((in_is_row) ? mm_row_unpad : mm_col_unpad);
         double *out = (out_color == 0) ? d_out : ((out_is_row) ? mm_row_unpad : mm_col_unpad);
-        compute_matmat(out, in, nrhs, config);
+        if (overlap && out_color != 0)
+        {
+            // The overlapped reduction must not read the buffer the next call broadcasts into.
+            const size_t need = (size_t)vec_out_len * block_size * nrhs;
+            if (need > mm_out_capacity)
+            {
+                gpuErrchk(cudaDeviceSynchronize());
+                gpuErrchk(cudaFree(mm_out_unpad));
+                gpuErrchk(cudaMalloc((void **)&mm_out_unpad, need * sizeof(double)));
+                mm_out_capacity = need;
+            }
+            out = mm_out_unpad;
+        }
+        compute_matmat(out, in, nrhs, config, overlap, input_on_all_ranks);
+    }
+    if (!all_double)
+    {
+        if (!mm_ev_done)
+        {
+            gpuErrchk(cudaEventCreateWithFlags(&mm_ev_main, cudaEventDisableTiming));
+            gpuErrchk(cudaEventCreateWithFlags(&mm_ev_done, cudaEventDisableTiming));
+        }
+        gpuErrchk(cudaEventRecord(mm_ev_done, comm.get_stream()));
     }
     if (sync)
+    {
         gpuErrchk(cudaStreamSynchronize(comm.get_stream()));
+        gpuErrchk(cudaEventSynchronize(mm_ev_done));
+        mm_reduce_pending = false;
+    }
 }
 
 void Matrix::matmat(const double *d_in, double *d_out, int nrhs, bool use_aux_mat, bool full,
-                    bool sync)
+                    bool sync, bool input_on_all_ranks)
 {
-    apply_matmat(d_in, d_out, nrhs, false, use_aux_mat, full, sync);
+    apply_matmat(d_in, d_out, nrhs, false, use_aux_mat, full, sync, input_on_all_ranks);
 }
 
 void Matrix::transpose_matmat(const double *d_in, double *d_out, int nrhs, bool use_aux_mat,
-                              bool full, bool sync)
+                              bool full, bool sync, bool input_on_all_ranks)
 {
-    apply_matmat(d_in, d_out, nrhs, true, use_aux_mat, full, sync);
+    apply_matmat(d_in, d_out, nrhs, true, use_aux_mat, full, sync, input_on_all_ranks);
 }
