@@ -319,6 +319,8 @@ TEST_F(MatvecTest, SharedMatmatBuffersMatchOwnBuffers)
         for (int rep = 0; rep < 2; rep++) {
             // A^* (replicated input) then B (B's row side is larger: grows the shared buffers)
             A.transpose_matmat(d_in, d_m, nrhs, false, false, false, true);
+            // sync=false: A's final reduction into d_m may still run on A's internal stream
+            gpuErrchk(cudaStreamWaitEvent(comm->get_stream(), A.matmat_done_event(), 0));
             B.matmat(d_m, d_out, nrhs, false, false, true);
         }
         res.assign(db_len * nrhs, 0.0);

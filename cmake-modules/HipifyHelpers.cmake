@@ -24,8 +24,18 @@ function(hipify_directory)
         message(FATAL_ERROR "hipify_directory: Missing required arguments (BASE_CUDA_DIR, OUTPUT_HIP_DIR, GENERATED_HIP_SOURCES_VAR, GENERATED_HIP_HEADERS_VAR, INPUT_FILES_LIST).")
     endif()
 
+    # Prefer the hipify-perl of the loaded ROCm ($ROCM_PATH/bin, $HIP_PATH/bin): a hipify from an
+    # older ROCm emits hipblas*_v2 names that ROCm 7 hipBLAS no longer has. The old hard-coded
+    # hints stay as the fallback. -DHIPIFY_PERL_EXECUTABLE=... overrides the search.
+    set(_hipify_hints "")
+    if(DEFINED ENV{ROCM_PATH})
+        list(APPEND _hipify_hints "$ENV{ROCM_PATH}/bin")
+    endif()
+    if(DEFINED ENV{HIP_PATH})
+        list(APPEND _hipify_hints "$ENV{HIP_PATH}/bin")
+    endif()
     find_program(HIPIFY_PERL_EXECUTABLE hipify-perl
-        HINTS ENV ROCM_PATH /opt/rocm-6.4.0/bin /opt/rocm-6.4.0/hip/bin # Adjust if ROCM_PATH is not standard
+        HINTS ${_hipify_hints} ENV ROCM_PATH /opt/rocm-6.4.0/bin /opt/rocm-6.4.0/hip/bin
         DOC "Path to hipify-perl executable")
 
     if(NOT HIPIFY_PERL_EXECUTABLE)

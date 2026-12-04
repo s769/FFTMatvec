@@ -289,6 +289,11 @@ public:
      * which runs on an internal stream over a duplicate communicator so that it overlaps
      * the next call; matmat_done_event() marks completion (FFTMATVEC_MATMAT_OVERLAP=0 keeps
      * the reduction on comm.get_stream()). The decision must be the same on all ranks.
+     * With sync == false the caller must wait on matmat_done_event() (cudaStreamWaitEvent
+     * or cudaEventSynchronize) before anything reads d_out, on ANY stream including
+     * comm.get_stream(), e.g. before passing d_out as the input of another matrix's
+     * matmat. Only a later call on the same matrix waits for it automatically, and only
+     * before that call writes its own output.
      */
     void matmat(const double *d_in, double *d_out, int nrhs, bool use_aux_mat = false,
                 bool full = false, bool sync = true, bool input_on_all_ranks = false);
@@ -319,8 +324,9 @@ public:
      * @brief Event recorded when the last matmat / transpose_matmat result is complete.
      * With sync == false the final reduction may still run on a separate stream after the
      * call's work on comm.get_stream(); wait on this event (cudaStreamWaitEvent) before
-     * reading the result on another stream. FFTMATVEC_MATMAT_OVERLAP=0 keeps everything on
-     * comm.get_stream().
+     * reading the result on any stream, comm.get_stream() included: work queued later on
+     * comm.get_stream() is not ordered after the reduction. FFTMATVEC_MATMAT_OVERLAP=0 keeps
+     * everything on comm.get_stream().
      */
     cudaEvent_t matmat_done_event() { return mm_ev_done; }
 
